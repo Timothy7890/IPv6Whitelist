@@ -2,7 +2,8 @@ import Foundation
 import Darwin
 
 // This executable is a short-lived, explicitly authorized route controller. It
-// never accepts shell commands, file paths, network interfaces, or CIDR ranges.
+// never accepts shell commands, file paths or CIDR ranges; the only interface
+// input is "auto" or a physical en* name (see Interfaces.swift).
 private let maximumRequestBytes = 65_536
 private let maximumAddresses = 256
 private let subprocessTimeout: TimeInterval = 3
@@ -42,14 +43,21 @@ private func rawCanonicalIPv6(_ value: String) -> String? {
 
 // Scoped link-local router addresses must retain their zone. A zone identifies
 // the gateway; it does not make the host route itself IFSCOPE.
-private func canonicalGateway(_ input: String) -> String? {
+private func canonicalGateway(_ input: String, interface: String = "en0") -> String? {
+    guard isPhysicalInterfaceName(interface) else { return nil }
     let pieces = input.split(separator: "%", omittingEmptySubsequences: false)
-    guard pieces.count == 1 || (pieces.count == 2 && pieces[1] == "en0"),
+    guard pieces.count == 1 || (pieces.count == 2 && String(pieces[1]) == interface),
           let address = rawCanonicalIPv6(String(pieces[0])), let bytes = ipv6Bytes(address) else { return nil }
     let linkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80
     let unicast = (bytes[0] & 0xe0) == 0x20 || (bytes[0] & 0xfe) == 0xfc
     guard linkLocal || unicast else { return nil }
-    return linkLocal ? address + "%en0" : address
+    return linkLocal ? address + "%" + interface : address
+}
+
+// The interface a zoned gateway ("fe80::1%en9") belongs to.
+private func gatewayZone(_ gateway: String) -> String? {
+    let pieces = gateway.split(separator: "%")
+    return pieces.count == 2 && isPhysicalInterfaceName(String(pieces[1])) ? String(pieces[1]) : nil
 }
 
 private func routeAddress(_ destination: String) -> String? {
@@ -95,42 +103,45 @@ private func routeNetworkChanged(oldGateway: String, oldFingerprint: String?,
     gateway != oldGateway || fingerprint == nil || fingerprint != oldFingerprint
 }
 
-private func currentWiFiGateway(routes: [RouteRecord], ifconfig: String, scopedRoute: String) -> String? {
+private func currentWiFiGateway(routes: [RouteRecord], ifconfig: String, scopedRoute: String,
+                                interface: String = "en0") -> String? {
     guard hasUsableWiFiIPv6(ifconfig) else { return nil }
     let candidates = routes.filter {
-        $0.destination == "default" && $0.interface == "en0" && $0.flags.contains("I") &&
+        $0.destination == "default" && $0.interface == interface && $0.flags.contains("I") &&
         $0.flags.contains("G") && !$0.flags.contains("R") && !$0.flags.contains("B")
-    }.compactMap { canonicalGateway($0.gateway) }
+    }.compactMap { canonicalGateway($0.gateway, interface: interface) }
     guard !candidates.isEmpty else { return nil }
     let lines = scopedRoute.components(separatedBy: "\n")
     func value(_ key: String) -> String? {
         lines.first(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix(key + ":") })?
             .components(separatedBy: ":").dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespaces)
     }
-    guard value("interface") == "en0", value("flags")?.contains("IFSCOPE") == true,
-          let router = value("gateway").flatMap(canonicalGateway), candidates.contains(router) else { return nil }
+    guard value("interface") == interface, value("flags")?.contains("IFSCOPE") == true,
+          let router = value("gateway").flatMap({ canonicalGateway($0, interface: interface) }),
+          candidates.contains(router) else { return nil }
     return router
 }
 
-private func isOwnedMatch(_ route: RouteRecord, address: String, gateway: String) -> Bool {
-    routeAddress(route.destination) == address && route.interface == "en0" &&
-    canonicalGateway(route.gateway) == gateway && route.flags.contains("S") &&
+private func isOwnedMatch(_ route: RouteRecord, address: String, gateway: String, interface: String = "en0") -> Bool {
+    routeAddress(route.destination) == address && route.interface == interface &&
+    canonicalGateway(route.gateway, interface: interface) == gateway && route.flags.contains("S") &&
     route.flags.contains("H") && route.flags.contains("G") && !route.flags.contains("I") &&
     !route.flags.contains("R") && !route.flags.contains("B")
 }
 
-// A scoped Wi-Fi link-local gateway attached to a utun interface is an
-// unusable leftover after a network switch. Recovery is restricted to desired
-// single-host rules and only when that old gateway is absent from en0 defaults.
+// A scoped physical-interface link-local gateway attached to a utun interface
+// is an unusable leftover after a network switch. Recovery is restricted to
+// desired single-host rules and only when that old gateway is absent from the
+// defaults of its own interface.
 private func isStrandedWiFiRoute(_ route: RouteRecord, address: String,
                                 currentGateway: String, routes: [RouteRecord]) -> Bool {
     guard routeAddress(route.destination) == address, route.interface.hasPrefix("utun"),
-          route.gateway.hasSuffix("%en0"), let old = canonicalGateway(route.gateway),
+          let zone = gatewayZone(route.gateway), let old = canonicalGateway(route.gateway, interface: zone),
           old != currentGateway, let raw = old.split(separator: "%").first,
           let bytes = ipv6Bytes(String(raw)), bytes[0] == 0xfe, bytes[1] & 0xc0 == 0x80,
           route.flags.contains("S"), route.flags.contains("H"), route.flags.contains("G"),
           !route.flags.contains("I"), !route.flags.contains("R"), !route.flags.contains("B") else { return false }
-    return !routes.contains { $0.destination == "default" && $0.interface == "en0" && canonicalGateway($0.gateway) == old }
+    return !routes.contains { $0.destination == "default" && $0.interface == zone && canonicalGateway($0.gateway, interface: zone) == old }
 }
 
 private func exactUnscopedRoutes(_ routes: [RouteRecord], address: String) -> [RouteRecord] {
@@ -143,8 +154,13 @@ private func broadDefaults(_ routes: [RouteRecord]) -> [RouteRecord] {
 
 private final class RouteController {
     var enabled = false
+    private(set) var interfaceMode = automaticInterfaceMode
     private var desired: Set<String> = []
     private var owned: [String: String] = [:]
+    // Interface each owned route was added on (its gateway may be unzoned).
+    private var ownedInterfaces: [String: String] = [:]
+    private var hardwarePorts = ""
+    private var hardwarePortsAt: TimeInterval = -1_000
     // Keep the fingerprint with each owned route. If deletion fails, retaining
     // its old fingerprint makes the next poll retry instead of accepting it.
     private var ownedFingerprints: [String: String] = [:]
@@ -171,22 +187,43 @@ private final class RouteController {
         duplicates = repeats.sorted().map { "重复地址已合并：\($0)" }
     }
 
+    func setInterfaceMode(_ value: String) throws {
+        guard isValidInterfaceMode(value) else { throw helperError("无效的网卡选择：\(value.prefix(20))") }
+        interfaceMode = value
+    }
+
+    private func forget(_ address: String) {
+        owned.removeValue(forKey: address)
+        ownedFingerprints.removeValue(forKey: address)
+        ownedInterfaces.removeValue(forKey: address)
+    }
+
+    // Hardware-port names change only when adapters are plugged in; refresh
+    // them at most once a minute (networksetup is comparatively slow).
+    private func currentHardwarePorts() -> String {
+        if monotonicNow() - hardwarePortsAt > 60 {
+            let result = run("/usr/sbin/networksetup", ["-listallhardwareports"])
+            if result.status == 0 && !result.timedOut { hardwarePorts = result.output }
+            hardwarePortsAt = monotonicNow()
+        }
+        return hardwarePorts
+    }
+
     // Route ownership is retained only while the exact static, unscoped host
     // route we installed is still present. Existing routes are never adopted.
     private func deleteOwned(_ address: String, gateway: String) throws {
+        let interface = ownedInterfaces[address] ?? gatewayZone(gateway) ?? "en0"
         let fresh = try snapshot()
         let exact = exactUnscopedRoutes(fresh, address: address)
-        guard exact.count == 1, isOwnedMatch(exact[0], address: address, gateway: gateway) else {
-            owned.removeValue(forKey: address)
-            ownedFingerprints.removeValue(forKey: address)
+        guard exact.count == 1, isOwnedMatch(exact[0], address: address, gateway: gateway, interface: interface) else {
+            forget(address)
             if !exact.isEmpty { throw helperError("路由已被其他程序修改，已停止管理：\(address)") }
             return
         }
         let result = run("/sbin/route", ["-n", "delete", "-inet6", "-host", address, gateway])
         let remaining = try snapshot()
-        if !remaining.contains(where: { isOwnedMatch($0, address: address, gateway: gateway) }) {
-            owned.removeValue(forKey: address)
-            ownedFingerprints.removeValue(forKey: address)
+        if !remaining.contains(where: { isOwnedMatch($0, address: address, gateway: gateway, interface: interface) }) {
+            forget(address)
         } else {
             throw helperError(result.timedOut ? "删除路由超时：\(address)" : "无法删除本应用路由：\(address)")
         }
@@ -197,24 +234,43 @@ private final class RouteController {
         var conflicts = duplicates
         do {
             var routes = try snapshot()
-            let interfaceState = run("/sbin/ifconfig", ["en0"])
-            let scoped = run("/sbin/route", ["-n", "get", "-inet6", "-ifscope", "en0", "default"])
-            let gateway = (interfaceState.status == 0 && !interfaceState.timedOut && scoped.status == 0 && !scoped.timedOut)
-                ? currentWiFiGateway(routes: routes, ifconfig: interfaceState.output, scopedRoute: scoped.output) : nil
+            // Find every physical interface, the router of each one that has
+            // IPv6, then the one to use ("auto": wired before Wi-Fi).
+            let allInterfaces = run("/sbin/ifconfig", [])
+            let blocks = allInterfaces.status == 0 && !allInterfaces.timedOut ? parseIfconfigBlocks(allInterfaces.output) : [:]
+            var physical = discoverInterfaces(ifconfig: allInterfaces.status == 0 ? allInterfaces.output : "",
+                                                hardwarePorts: currentHardwarePorts())
+            for index in physical.indices where physical[index].hasIPv6 {
+                let name = physical[index].name
+                let scoped = run("/sbin/route", ["-n", "get", "-inet6", "-ifscope", name, "default"])
+                if scoped.status == 0 && !scoped.timedOut, let block = blocks[name] {
+                    physical[index].gateway = currentWiFiGateway(routes: routes, ifconfig: block,
+                                                                  scopedRoute: scoped.output, interface: name)
+                }
+            }
+            let chosen = pickInterface(mode: interfaceMode, candidates: physical)
+            let interface = chosen?.name
+            let gateway = chosen?.gateway
             // No gateway/disconnected means no current fingerprint. Successful
             // stale-route removal below also forgets that route's fingerprint.
-            let fingerprint = gateway == nil ? nil : usableWiFiIPv6Fingerprint(interfaceState.output)
+            // The interface name is part of it, so switching interfaces
+            // recreates every route.
+            let fingerprint = chosen.flatMap { c in blocks[c.name].flatMap(usableWiFiIPv6Fingerprint).map { c.name + "|" + $0 } }
+            // Hosts on the chosen interface's own LAN are reached directly
+            // through its on-link prefix route; a host route would only send
+            // them through the router.
+            let onLink = Set(desired.filter { isOnLink($0, prefixes: chosen?.prefixes ?? []) })
 
-            // Always retire stale owned routes, including after Wi-Fi loses IPv6.
+            // Always retire stale owned routes, including after the interface loses IPv6.
             for (address, oldGateway) in owned.sorted(by: { $0.key < $1.key }) {
+                let oldInterface = ownedInterfaces[address] ?? gatewayZone(oldGateway) ?? "en0"
                 let exact = exactUnscopedRoutes(routes, address: address)
-                if exact.count != 1 || !isOwnedMatch(exact[0], address: address, gateway: oldGateway) {
-                    owned.removeValue(forKey: address)
-                    ownedFingerprints.removeValue(forKey: address)
+                if exact.count != 1 || !isOwnedMatch(exact[0], address: address, gateway: oldGateway, interface: oldInterface) {
+                    forget(address)
                     if !exact.isEmpty { conflicts.append("已有路由由其他程序管理：\(address)") }
                     continue
                 }
-                if !enabled || !desired.contains(address) ||
+                if !enabled || !desired.contains(address) || onLink.contains(address) ||
                     routeNetworkChanged(oldGateway: oldGateway, oldFingerprint: ownedFingerprints[address],
                                         gateway: gateway, fingerprint: fingerprint) {
                     do { try deleteOwned(address, gateway: oldGateway) }
@@ -223,9 +279,9 @@ private final class RouteController {
             }
             routes = try snapshot()
 
-            if enabled, let gateway, let fingerprint {
+            if enabled, let gateway, let fingerprint, let interface {
                 var mutations = 0
-                for address in desired.sorted() where owned[address] == nil {
+                for address in desired.sorted() where owned[address] == nil && !onLink.contains(address) {
                     var exact = exactUnscopedRoutes(routes, address: address)
                     if !exact.isEmpty {
                         if exact.count == 1 && isStrandedWiFiRoute(exact[0], address: address, currentGateway: gateway, routes: routes) {
@@ -265,10 +321,10 @@ private final class RouteController {
                     }
                     owned[address] = gateway
                     ownedFingerprints[address] = fingerprint
+                    ownedInterfaces[address] = interface
                     routes = try snapshot()
-                    if !routes.contains(where: { isOwnedMatch($0, address: address, gateway: gateway) }) {
-                        owned.removeValue(forKey: address)
-                        ownedFingerprints.removeValue(forKey: address)
+                    if !routes.contains(where: { isOwnedMatch($0, address: address, gateway: gateway, interface: interface) }) {
+                        forget(address)
                         errors.append("未能确认路由生效：\(address)")
                     }
                 }
@@ -285,12 +341,18 @@ private final class RouteController {
                     .first(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("interface:") })?
                     .split(separator: ":", maxSplits: 1).last?.trimmingCharacters(in: .whitespaces) : nil
             status = HelperStatus(enabled: enabled, wifiGateway: gateway,
-                activeRoutes: owned.sorted(by: { $0.key < $1.key }).map { ManagedRoute(address: $0.key, gateway: $0.value) },
+                activeRoutes: owned.sorted(by: { $0.key < $1.key }).map {
+                    ManagedRoute(address: $0.key, gateway: $0.value, interface: ownedInterfaces[$0.key])
+                },
                 conflicts: Array(Set(conflicts)).sorted(), error: errors.isEmpty ? nil : errors.joined(separator: "\n"),
                 broadDefaults: broadDefaults(routes), defaultIPv6Interface: primary,
-                updatedAt: Date().timeIntervalSince1970)
+                updatedAt: Date().timeIntervalSince1970,
+                protocolVersion: helperProtocolVersion, interfaceMode: interfaceMode, interface: interface,
+                interfaces: physical, onLink: onLink.sorted())
         } catch {
             status.enabled = enabled
+            status.protocolVersion = helperProtocolVersion
+            status.interfaceMode = interfaceMode
             status.error = error.localizedDescription
             status.updatedAt = Date().timeIntervalSince1970
         }
@@ -492,6 +554,35 @@ private func selfTest() throws {
     let reordered = "en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tinet6 2001:0db8::20 prefixlen 64 temporary\n\tinet6 2001:db8::10 prefixlen 64\n\tstatus: active\n"
     try check(usableWiFiIPv6Fingerprint(withTemporary) == usableWiFiIPv6Fingerprint(reordered), "fingerprint ignores address order and IPv6 spelling")
     try check(canonicalGateway("fe80::1%en1") == nil && canonicalGateway("::1") == nil, "reject foreign gateway/interface")
+    try check(canonicalGateway("fe80::1%en9", interface: "en9") == "fe80::1%en9", "accept the chosen wired interface")
+    try check(canonicalGateway("fe80::1", interface: "utun3") == nil, "never accept a VPN interface")
+    try check(isValidInterfaceMode("auto") && isValidInterfaceMode("en12") && !isValidInterfaceMode("utun9") &&
+              !isValidInterfaceMode("en") && !isValidInterfaceMode("en0;x") && !isValidInterfaceMode("bridge0"), "interface mode limits")
+    let ifAll = "lo0: flags=8049<UP,LOOPBACK,RUNNING> mtu 16384\n\tinet6 ::1 prefixlen 128\n" +
+        "en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tinet6 2408:8642::18 prefixlen 64 autoconf\n\tstatus: active\n" +
+        "en9: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tinet6 fe80::1%en9 prefixlen 64 scopeid 0x28\n\tinet6 2001:da8:e000:7705:7b::76 prefixlen 64 autoconf secured\n\tstatus: active\n" +
+        "en4: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tstatus: inactive\n" +
+        "utun9: flags=8051<UP,POINTOPOINT,RUNNING> mtu 4064\n\tinet6 fd00:1234:ffff::10 prefixlen 64\n"
+    let ports = "Hardware Port: Wi-Fi\nDevice: en0\nEthernet Address: x\n\nHardware Port: AX88179B\nDevice: en9\n\nHardware Port: Ethernet Adapter (en4)\nDevice: en4\n"
+    var found = discoverInterfaces(ifconfig: ifAll, hardwarePorts: ports)
+    try check(found.map(\.name) == ["en4", "en9", "en0"] && found[2].isWiFi && !found[0].active, "discover physical interfaces, Wi-Fi last")
+    try check(found[1].prefixes == [IPv6Prefix(address: "2001:da8:e000:7705:7b::76", prefixLength: 64)], "global prefixes only")
+    try check(pickInterface(mode: "auto", candidates: found) == nil, "no gateway, no interface")
+    found[1].gateway = "fe80::9%en9"; found[2].gateway = "fe80::1%en0"
+    try check(pickInterface(mode: "auto", candidates: found)?.name == "en9", "auto prefers wired")
+    try check(pickInterface(mode: "en0", candidates: found)?.name == "en0", "manual choice wins")
+    try check(pickInterface(mode: "en4", candidates: found) == nil, "manual choice without IPv6 waits")
+    found[1].gateway = nil
+    try check(pickInterface(mode: "auto", candidates: found)?.name == "en0", "auto falls back to Wi-Fi")
+    try check(isOnLink("2001:da8:e000:7705:7087:cd20:8ec8:2e20", prefixes: found[1].prefixes), "same /64 is on-link")
+    try check(!isOnLink("2001:da8:e000:7706::1", prefixes: found[1].prefixes), "other /64 is not")
+    try check(isOnLink("2001:db8:0:1f::1", prefixes: [IPv6Prefix(address: "2001:db8:0:10::1", prefixLength: 60)]) &&
+              !isOnLink("2001:db8:0:20::1", prefixes: [IPv6Prefix(address: "2001:db8:0:10::1", prefixLength: 60)]), "odd prefix lengths")
+    let wiredRoute = RouteRecord(destination: "2001:db8::5", gateway: "fe80::9%en9", flags: "UGHS", interface: "en9")
+    try check(isOwnedMatch(wiredRoute, address: "2001:db8::5", gateway: "fe80::9%en9", interface: "en9") &&
+              !isOwnedMatch(wiredRoute, address: "2001:db8::5", gateway: "fe80::9%en9"), "ownership is per interface")
+    let strandedWired = RouteRecord(destination: "2001:db8::2", gateway: "fe80::9%en9", flags: "UGHS", interface: "utun5")
+    try check(isStrandedWiFiRoute(strandedWired, address: "2001:db8::2", currentGateway: "fe80::1%en0", routes: routes), "recover stranded wired host")
     try check(canonicalGateway("fe80::1") == "fe80::1%en0", "link-local scope")
     try check(broadDefaults(routes).count == 1, "distinguish broad default")
     try check(isOwnedMatch(routes[2], address: "2001:db8::2", gateway: "fe80::1%en0"), "recognize owned host route")
@@ -576,19 +667,20 @@ private enum HelperMain {
                     let request = try readRequest(client)
                     switch request.command {
                     case "status":
-                        guard request.addresses == nil && request.gateway == nil else { throw helperError("status 不接受参数") }
+                        guard request.addresses == nil && request.gateway == nil && request.interface == nil else { throw helperError("status 不接受参数") }
                     case "enable", "update":
                         guard let addresses = request.addresses, request.gateway == nil else { throw helperError("缺少白名单地址") }
+                        if let mode = request.interface { try controller.setInterfaceMode(mode) }
                         try controller.setAddresses(addresses)
                         if request.command == "enable" { controller.enabled = true }
                         controller.reconcile()
                     case "disable", "stop":
-                        guard request.addresses == nil && request.gateway == nil else { throw helperError("不接受额外参数") }
+                        guard request.addresses == nil && request.gateway == nil && request.interface == nil else { throw helperError("不接受额外参数") }
                         controller.enabled = false
                         controller.reconcile()
                         shouldStop = request.command == "stop"
                     case "removeBroadDefault":
-                        guard let gateway = request.gateway, request.addresses == nil else { throw helperError("缺少待删除的网关") }
+                        guard let gateway = request.gateway, request.addresses == nil, request.interface == nil else { throw helperError("缺少待删除的网关") }
                         try controller.removeBroadDefault(gateway: gateway)
                         controller.reconcile()
                     default: throw helperError("不支持的命令")

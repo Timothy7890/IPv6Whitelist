@@ -6,10 +6,10 @@ app_bundle="$output_dir/IPv6 白名单.app"
 mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
 cd "$project_dir"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx15.0 \
-  Sources/Models.swift Sources/IPv6.swift Sources/CommandRunner.swift Sources/HelperMain.swift \
+  Sources/Models.swift Sources/IPv6.swift Sources/Interfaces.swift Sources/CommandRunner.swift Sources/HelperMain.swift \
   -o "$app_bundle/Contents/MacOS/ipv6-route-helper"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx15.0 \
-  Sources/Models.swift Sources/IPv6.swift Sources/SSHImporter.swift \
+  Sources/Models.swift Sources/IPv6.swift Sources/Interfaces.swift Sources/SSHImporter.swift \
   Sources/SocketClient.swift Sources/CommandRunner.swift Sources/WeChatDiscovery.swift Sources/AppModel.swift \
   Sources/NetbridgeSync.swift Sources/SSHSyncModel.swift Sources/SSHSyncViews.swift Sources/Views.swift Sources/AppEntry.swift \
   -framework AppKit -framework SwiftUI -framework Security \
@@ -25,8 +25,8 @@ cat > "$app_bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.timo.IPv6Whitelist</string>
 <key>CFBundleExecutable</key><string>IPv6Whitelist</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.3.0</string>
-<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>1.4.0</string>
+<key>CFBundleVersion</key><string>7</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>CFBundleIconFile</key><string>AppIcon</string>

@@ -17,6 +17,14 @@ final class AppModel: ObservableObject {
     @Published var broadDefaultGateway: String? = nil
     @Published var ipv6ProtectionText = "正在检查 IPv6 默认出口…"
     @Published var lastUpdatedText = "尚未检查"
+    /// "auto" (wired first, then Wi-Fi) or a physical interface such as en9.
+    @Published private(set) var interfaceMode: String = {
+        let saved = UserDefaults.standard.string(forKey: "routeInterfaceMode") ?? automaticInterfaceMode
+        return isValidInterfaceMode(saved) ? saved : automaticInterfaceMode
+    }()
+    @Published private(set) var interfaces: [NetInterface] = []
+    @Published private(set) var activeInterface: String? = nil
+    @Published private(set) var onLinkCount = 0
 
     @Published private(set) var weChatEnabled = false
     @Published private(set) var weChatStatus = "自动维护已关闭"
@@ -211,7 +219,7 @@ final class AppModel: ObservableObject {
                 syncAgain = false
                 let addresses = effectiveAddresses
                 do {
-                    let response = try await service.request(HelperRequest(command: "update", addresses: addresses))
+                    let response = try await service.request(HelperRequest(command: "update", addresses: addresses, interface: interfaceMode))
                     accept(response)
                     if response.ok && addresses == effectiveAddresses { needsRouteSync = false }
                 } catch { report(error.localizedDescription) }
@@ -229,9 +237,9 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 try await ensureHelper()
-                let response = try await service.request(HelperRequest(command: "enable", addresses: effectiveAddresses))
+                let response = try await service.request(HelperRequest(command: "enable", addresses: effectiveAddresses, interface: interfaceMode))
                 accept(response)
-                if response.ok { log("已启用白名单；每 3 秒自动检查 Wi-Fi 网关") }
+                if response.ok { log("已启用白名单；每 3 秒自动检查出口网卡与网关") }
                 nextDiscovery = .distantPast
             } catch { report(error.localizedDescription) }
             isBusy = false
@@ -251,10 +259,33 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func setInterfaceMode(_ mode: String) {
+        guard isValidInterfaceMode(mode), mode != interfaceMode else { return }
+        interfaceMode = mode
+        UserDefaults.standard.set(mode, forKey: "routeInterfaceMode")
+        log(mode == automaticInterfaceMode ? "出口网卡改为自动（优先有线）" : "出口网卡固定为 \(mode)")
+        if isEnabled { syncEntries() }
+    }
+
+    /// Human-readable name for a mode or interface ("en9 · AX88179B").
+    func interfaceTitle(_ name: String) -> String {
+        if name == automaticInterfaceMode { return "自动（优先有线）" }
+        if let found = interfaces.first(where: { $0.name == name }) { return "\(name) · \(found.label)" }
+        return name
+    }
+
     private func ensureHelper() async throws {
         if let response = try? await service.request(HelperRequest(command: "status")) {
-            accept(response)
-            return
+            if response.status?.protocolVersion == helperProtocolVersion {
+                accept(response)
+                return
+            }
+            // An older helper from a previous version is still running: it
+            // would ignore the interface choice. Stop it (it cleans up its
+            // routes) and install the bundled one.
+            _ = try? await service.request(HelperRequest(command: "stop"))
+            log("检测到旧版路由服务，正在替换")
+            try await Task.sleep(nanoseconds: 800_000_000)
         }
         guard let helper = Bundle.main.url(forAuxiliaryExecutable: "ipv6-route-helper") else {
             throw LocalServiceError.unavailable("应用缺少路由辅助程序，请使用完整的 .app 文件。")
@@ -337,6 +368,10 @@ final class AppModel: ObservableObject {
 
     nonisolated private static func readOnlyStatus() -> HelperStatus {
         var status = HelperStatus()
+        // Interfaces for the picker while the helper isn't running (no routers).
+        status.interfaces = discoverInterfaces(
+            ifconfig: LocalCommand.run("/sbin/ifconfig", []).output,
+            hardwarePorts: LocalCommand.run("/usr/sbin/networksetup", ["-listallhardwareports"]).output)
         let table = LocalCommand.run("/usr/sbin/netstat", ["-rn", "-f", "inet6"]).output
         for line in table.split(separator: "\n") {
             let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -359,9 +394,17 @@ final class AppModel: ObservableObject {
     }
 
     private func display(_ status: HelperStatus) {
-        if let previous = lastStatus, previous.wifiGateway != status.wifiGateway {
-            log(status.wifiGateway.map { "Wi-Fi 网关已变更：\($0)" } ?? "当前 Wi-Fi 未提供 IPv6 网关，暂停添加路由")
+        if let previous = lastStatus, previous.wifiGateway != status.wifiGateway || previous.interface != status.interface {
+            if let gateway = status.wifiGateway {
+                log("出口网卡 \(status.interface ?? "en0")，网关 \(gateway)")
+            } else {
+                log("所选网卡当前没有 IPv6 网关，暂停添加路由")
+            }
         }
+        if let found = status.interfaces { interfaces = found }
+        activeInterface = status.interface
+        let onLink = Set(status.onLink ?? [])
+        onLinkCount = onLink.count
         let firstConnection = lastStatus == nil
         lastStatus = status
         isEnabled = status.enabled
@@ -373,6 +416,7 @@ final class AppModel: ObservableObject {
             if !entry.enabled { nextRouteStatus[entry.address] = "未勾选" }
             else if entry.isWeChatAutomatic && !weChatEnabled { nextRouteStatus[entry.address] = "自动维护已暂停" }
             else if active.contains(entry.address) { nextRouteStatus[entry.address] = "直连中" }
+            else if status.enabled && onLink.contains(entry.address) { nextRouteStatus[entry.address] = "同网段直连" }
             else if status.conflicts.contains(where: { $0.contains(entry.address) }) { nextRouteStatus[entry.address] = "路由冲突" }
             else if status.enabled && status.wifiGateway == nil { nextRouteStatus[entry.address] = "等待 IPv6" }
             else if status.enabled { nextRouteStatus[entry.address] = "待应用" }
@@ -380,7 +424,8 @@ final class AppModel: ObservableObject {
         }
         if nextRouteStatus != routeStatus { routeStatus = nextRouteStatus }
         if status.enabled {
-            statusText = status.wifiGateway == nil ? "等待支持 IPv6 的 Wi-Fi" : "正在管理 \(status.activeRoutes.count) 条直连路由"
+            statusText = status.wifiGateway == nil ? "等待支持 IPv6 的网络" :
+                "正在管理 \(status.activeRoutes.count) 条直连路由" + (onLink.isEmpty ? "" : "，\(onLink.count) 个同网段直连")
         } else { statusText = helperReady ? "管理已停用 · 路由服务就绪" : "尚未启用路由管理" }
         broadDefaultGateway = status.broadDefaults.first(where: { $0.flags.contains("S") })?.gateway
         if !status.broadDefaults.isEmpty {

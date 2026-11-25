@@ -23,6 +23,7 @@ struct RouteRecord: Codable, Equatable {
 struct ManagedRoute: Codable, Equatable {
     var address: String
     var gateway: String
+    var interface: String? = nil
 }
 
 struct HelperStatus: Codable {
@@ -34,12 +35,20 @@ struct HelperStatus: Codable {
     var broadDefaults: [RouteRecord] = []
     var defaultIPv6Interface: String? = nil
     var updatedAt: Double = Date().timeIntervalSince1970
+    // Protocol 2: chosen egress interface. wifiGateway then holds that
+    // interface's router (the name is kept for compatibility).
+    var protocolVersion: Int? = nil
+    var interfaceMode: String? = nil      // "auto" or en*
+    var interface: String? = nil          // interface in use, nil while none qualifies
+    var interfaces: [NetInterface]? = nil // physical candidates
+    var onLink: [String]? = nil           // whitelisted hosts on the same LAN: no route needed
 }
 
 struct HelperRequest: Codable {
     var command: String
     var addresses: [String]? = nil
     var gateway: String? = nil
+    var interface: String? = nil // "auto" or en*; enable/update only
 }
 
 struct HelperResponse: Codable {
@@ -48,5 +57,5 @@ struct HelperResponse: Codable {
     var status: HelperStatus? = nil
 }
 
-let helperProtocolVersion = 1
+let helperProtocolVersion = 2
 func helperSocketPath(uid: UInt32) -> String { "/var/run/wifi-ipv6-\(uid)/control.sock" }

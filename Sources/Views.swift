@@ -106,16 +106,17 @@ struct MainView: View {
             }
 
             VStack(alignment: .leading, spacing: 12) {
-                Label("自动适配 Wi-Fi", systemImage: "arrow.triangle.2.circlepath")
+                Label("自动适配网络", systemImage: "arrow.triangle.2.circlepath")
                     .font(.system(size: 12, weight: .semibold))
-                Text("开启管理后，切换 Wi-Fi 时会自动读取新网关，更新白名单路由。")
+                Text("开启管理后，插拔网线或切换 Wi-Fi 时会自动选择出口并更新白名单路由。")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                     .lineSpacing(5).fixedSize(horizontal: false, vertical: true)
                 Rectangle().fill(UITheme.line).frame(height: 1)
                 HStack {
-                    Text("固定网卡").foregroundStyle(.secondary)
+                    Text("出口网卡").foregroundStyle(.secondary)
                     Spacer()
-                    Text("en0").font(.system(size: 11, weight: .medium, design: .monospaced))
+                    Text(model.activeInterface ?? (model.interfaceMode == automaticInterfaceMode ? "自动" : model.interfaceMode))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
                 }.font(.system(size: 11))
             }
             .padding(14)
@@ -170,7 +171,7 @@ struct MainView: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("IPv6 白名单").font(.system(size: 27, weight: .bold))
-                    Text("为指定服务器保留 Wi-Fi 直连路径")
+                    Text("为指定服务器保留直连路径（有线或 Wi-Fi）")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -220,17 +221,20 @@ struct MainView: View {
 
                 VStack(alignment: .leading, spacing: 13) {
                     HStack {
-                        Label("当前 Wi-Fi 网关", systemImage: "wifi")
+                        Label("出口网卡与网关", systemImage: model.activeInterface.flatMap { name in
+                            model.interfaces.first { $0.name == name } }?.isWiFi == false ? "cable.connector" : "wifi")
                             .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                         Spacer()
-                        Text("en0").font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                        interfacePicker
                     }
                     Text(model.gatewayText.isEmpty ? "等待 IPv6 网络" : model.gatewayText)
                         .font(.system(size: 13, weight: .medium, design: .monospaced))
                         .lineLimit(1).minimumScaleFactor(0.7).textSelection(.enabled)
-                    Text("随网络变化自动更新")
+                    Text(model.activeInterface.map { "正在使用 \(model.interfaceTitle($0))" +
+                            (model.onLinkCount > 0 ? " · \(model.onLinkCount) 个同网段地址无需路由" : "") }
+                         ?? "随网络变化自动更新")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .lineLimit(1).minimumScaleFactor(0.8)
                 }
                 .padding(17).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .background(UITheme.panel, in: RoundedRectangle(cornerRadius: 13))
@@ -312,6 +316,37 @@ struct MainView: View {
         }
         .padding(12)
         .background(UITheme.accent.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    // Auto (wired first) or one physical interface; ones without IPv6 are shown but disabled.
+    private var interfacePicker: some View {
+        Menu {
+            Button {
+                model.setInterfaceMode(automaticInterfaceMode)
+            } label: {
+                pickerRow("自动（优先有线）", selected: model.interfaceMode == automaticInterfaceMode)
+            }
+            if !model.interfaces.isEmpty { Divider() }
+            ForEach(model.interfaces) { item in
+                Button {
+                    model.setInterfaceMode(item.name)
+                } label: {
+                    pickerRow("\(item.name) · \(item.label)" + (item.hasIPv6 ? "" : (item.active ? "（无 IPv6）" : "（未连接）")),
+                              selected: model.interfaceMode == item.name)
+                }
+                .disabled(!item.hasIPv6 && model.interfaceMode != item.name)
+            }
+        } label: {
+            Text(model.interfaceMode == automaticInterfaceMode ? "自动" : model.interfaceMode)
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+        }
+        .menuStyle(.borderlessButton).fixedSize()
+        .disabled(model.isBusy)
+        .help("选择白名单路由的出口网卡")
+    }
+
+    @ViewBuilder private func pickerRow(_ title: String, selected: Bool) -> some View {
+        if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
     }
 
     private var broadDefaultWarning: some View {
@@ -503,7 +538,7 @@ struct MainView: View {
                 VStack(alignment: .leading, spacing: 22) {
             helpItem("bubble.left.and.bubble.right", "微信 IPv6 自动维护", "每 3 秒读取微信及辅助进程的连接目标；微信未运行时每 15 秒检查。最多缓存 128 个动态地址，总白名单上限 256。关闭自动维护会撤销动态路由但保留缓存；手动条目保留。动态地址 7 天未出现且无连接时清理，停用条目不会自动恢复。")
             helpItem("network", "自动发现的范围", "可能包括微信内打开的网站。规则按目标 IP 对整台 Mac 生效。无法识别本地代理背后的目标，也不保证捕获极短连接或所有 UDP 目标。不会强制 IPv6；首次连接可能需要重试。只读取进程路径、连接地址和状态，不读取聊天内容。")
-            helpItem("wifi", "切换 Wi-Fi 无需修改地址", "管理运行时会读取 en0 的 IPv6 网关，并更新本应用管理的主机路由。新网络没有 IPv6 时，白名单无法通过 IPv6 直连。")
+            helpItem("wifi", "插网线或切换 Wi-Fi 无需修改地址", "出口网卡可选“自动（优先有线）”或固定某块网卡（如 en0、en9）。管理运行时会读取所选网卡的 IPv6 网关并更新本应用管理的主机路由；与该网卡同一网段的地址不加路由，直接走局域网。所选网卡没有 IPv6 时暂停添加路由。")
             helpItem("lock.shield", "白名单地址会看到你的真实出口", "白名单通过 Wi-Fi 直接连接，目标服务器可以看到该网络的公网 IPv6。移除默认直连路由不会自动启用代理；Shadowrocket 未配置好时，白名单外 IPv6 可能不可用。")
             helpItem("doc.on.doc", "系统 HTTP 代理需要额外规则", "使用系统 HTTP/HTTPS 代理的应用会先将请求交给 Shadowrocket，单靠主机路由不能强制这些请求直连。点击“复制 Shadowrocket 直连规则”，将 DIRECT 规则加入其配置，并放在其他可能先匹配的规则之前。")
             helpItem("arrow.down.doc", "SSH 导入可以重复执行", "导入 SSH 配置中的 IPv6 字面地址。重复地址会合并；域名不自动解析。导入仅更新本应用的白名单，不修改 SSH 配置。")

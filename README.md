@@ -1,6 +1,6 @@
 # IPv6 白名单
 
-本机使用的 macOS 原生工具：为白名单中的 IPv6 地址维护经 Wi-Fi `en0` 出口的 `/128` 主机路由，让 SSH 等直连应用无需指定 `-b`。当前版本面向 **Apple Silicon、macOS 15 或更新版本**。
+本机使用的 macOS 原生工具：为白名单中的 IPv6 地址维护经所选网卡（默认自动：优先有线，其次 Wi-Fi `en0`）出口的 `/128` 主机路由，让 SSH 等直连应用无需指定 `-b`。当前版本面向 **Apple Silicon、macOS 15 或更新版本**。
 
 ## 开始使用
 
@@ -60,7 +60,7 @@ open "$PWD/build/IPv6 白名单.app"
 
 ```bash
 "./build/IPv6 白名单.app/Contents/MacOS/ipv6-route-helper" --self-test
-xcrun swiftc Sources/Models.swift Sources/IPv6.swift Sources/SSHImporter.swift \
+xcrun swiftc Sources/Models.swift Sources/IPv6.swift Sources/Interfaces.swift Sources/SSHImporter.swift \
   ImporterTests/main.swift -o ./build/import-tests
 ./build/import-tests
 ```
@@ -70,6 +70,21 @@ xcrun swiftc Sources/Models.swift Sources/IPv6.swift Sources/SSHImporter.swift \
 `integration-test.py` 是供维护者使用的管理员集成测试：会临时添加两条文档保留地址的 `/128` 路由，检查增删、普通选路、退出清理及默认路由保持不变，最终清理测试数据。它不发送外部网络数据；运行前需了解会实际修改测试路由，且当前 Wi-Fi 必须有 IPv6 网关。
 
 主要源码分工：`AppModel.swift` 管理状态与持久化；`HelperMain.swift` 管理权限边界和路由生命周期；`SocketClient.swift` 负责本地通信；`SSHImporter.swift` 与 `IPv6.swift` 负责配置导入和地址校验；`Views.swift`/`AppEntry.swift` 提供窗口与菜单栏。
+
+## 1.4.0：选择出口网卡
+
+“出口网卡与网关”卡片右上角可以选择：
+
+- **自动（优先有线）**（默认）：有 IPv6 网关的有线网卡（如 USB 网卡 `en9`）优先，其次 Wi-Fi `en0`。插拔网线后约 3 秒内自动切换。
+- **固定某块网卡**：列表来自 `ifconfig` 与 `networksetup -listallhardwareports`，只列出有硬件端口名的物理 `en*` 网卡；没有 IPv6 的显示为灰色。固定的网卡暂时没有 IPv6 时暂停添加路由，不会自动换到别的网卡。
+
+与所选网卡**同一网段**的白名单地址不加主机路由，直接走该网卡的局域网路由（列表中显示“同网段直连”）。例如插着校园网线时，`2001:da8:e000:7705::/64` 内的服务器直接经 `en9` 局域网访问，不再绕 Wi-Fi。
+
+切换网卡时，本应用旧网卡上的路由会先删除再按新网卡重建。辅助程序只接受 `auto` 或 `en` 加数字的网卡名，不接受 `utun`、`bridge` 等虚拟接口。选择保存在本机 `UserDefaults`（`routeInterfaceMode`）。
+
+升级后首次“开启管理”时，如果旧版辅助程序仍在运行，应用会先让它清理退出，再安装新的（需要再次管理员授权）。
+
+本功能只管 IPv6。IPv4 是否走有线取决于系统“服务顺序”和 Shadowrocket 的绕行路由，不在本应用范围内。
 
 ## 1.2.0：SSH Config 更新
 
@@ -96,7 +111,7 @@ SSH 对同一选项采用最先读到的值，所以生成的文件优先于主�
 开发验证：
 
 ```bash
-xcrun swiftc -swift-version 5 Sources/Models.swift Sources/IPv6.swift Sources/SSHImporter.swift \
+xcrun swiftc -swift-version 5 Sources/Models.swift Sources/IPv6.swift Sources/Interfaces.swift Sources/SSHImporter.swift \
   Sources/NetbridgeSync.swift SSHSyncTests/main.swift -o /tmp/ssh-sync-tests
 /tmp/ssh-sync-tests
 ```
@@ -117,7 +132,7 @@ xcrun swiftc -swift-version 5 Sources/Models.swift Sources/IPv6.swift Sources/SS
 开发验证：
 
 ```bash
-xcrun swiftc -swift-version 5 Sources/Models.swift Sources/IPv6.swift \
+xcrun swiftc -swift-version 5 Sources/Models.swift Sources/IPv6.swift Sources/Interfaces.swift \
   Sources/SocketClient.swift Sources/CommandRunner.swift Sources/WeChatDiscovery.swift Tests/main.swift -o /tmp/ipv6-discovery-tests
 /tmp/ipv6-discovery-tests
 /tmp/ipv6-discovery-tests --live  # 只读检查真实微信进程及连接
