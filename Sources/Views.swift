@@ -10,6 +10,7 @@ enum UITheme {
 
 private enum Workspace {
     case whitelist
+    case relay
     case sshConfig
 }
 
@@ -43,6 +44,7 @@ struct MainView: View {
             Rectangle().fill(UITheme.line).frame(width: 1)
             switch workspace {
             case .whitelist: mainContent
+            case .relay: RelayView(model: model, relay: .shared)
             case .sshConfig: SSHSyncView(sync: sshSync)
             }
         }
@@ -105,6 +107,7 @@ struct MainView: View {
                 Text("工作空间").font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary)
                     .padding(.horizontal, 10)
                 workspaceButton(.whitelist, title: "IP 白名单", systemImage: "checklist", count: model.entries.count)
+                workspaceButton(.relay, title: "本地中转", systemImage: "arrow.left.arrow.right")
                 workspaceButton(.sshConfig, title: "SSH Config 更新", systemImage: "terminal", count: sshSync.settings.mappings.count)
                 Button { showLogs = true } label: {
                     Label("运行记录", systemImage: "clock.arrow.circlepath")
@@ -159,14 +162,16 @@ struct MainView: View {
         .background(.ultraThinMaterial)
     }
 
-    private func workspaceButton(_ target: Workspace, title: String, systemImage: String, count: Int) -> some View {
+    private func workspaceButton(_ target: Workspace, title: String, systemImage: String, count: Int? = nil) -> some View {
         let selected = workspace == target
         return Button { workspace = target } label: {
             HStack(spacing: 10) {
                 Image(systemName: systemImage).font(.system(size: 15))
                 Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1)
                 Spacer()
-                Text("\(count)").font(.system(size: 11, weight: .medium, design: .rounded))
+                Group {
+                    if let count { Text("\(count)") } else { RelayBadge() }
+                }.font(.system(size: 11, weight: .medium, design: .rounded))
             }
             .foregroundStyle(selected ? UITheme.accent : Color.secondary)
             .padding(.horizontal, 12).padding(.vertical, 11)
@@ -623,6 +628,7 @@ struct MainView: View {
             helpItem("bubble.left.and.bubble.right", "微信 IPv6 自动维护", "每 3 秒读取微信及辅助进程的连接目标；微信未运行时每 15 秒检查。最多缓存 128 个动态地址，总白名单上限 256。关闭自动维护会撤销动态路由但保留缓存；手动条目保留。动态地址 7 天未出现且无连接时清理，停用条目不会自动恢复。")
             helpItem("network", "自动发现的范围", "可能包括微信内打开的网站。规则按目标 IP 对整台 Mac 生效。无法识别本地代理背后的目标，也不保证捕获极短连接或所有 UDP 目标。不会强制 IPv6；首次连接可能需要重试。只读取进程路径、连接地址和状态，不读取聊天内容。")
             helpItem("shield.lefthalf.filled", "白名单外 IPv6", "跟随系统不增加公网路由。指定 VPN 会将 2000::/3 导向所选隧道，默认勾选断线时拒绝。禁止直连会拒绝此范围的普通流量。白名单 /128 和其他更具体路由仍可优先。请先为代理节点保留必要的白名单。暂停 IPv6、停止管理或退出后撤销这些策略，系统重新选路。此功能不提供防火墙级隔离。")
+            helpItem("arrow.left.arrow.right", "本地中转", "仅在 127.0.0.1 监听，本机其他程序也能连接。中转经唯一的指定 VPN 向固定 IPv6 目标转发 TCP 和 UDP，不解析域名，不保存代理密码。停止路由管理不会停止监听。隧道失效后等待重连，退出应用即停止。UDP 收发计数用于判断回包，监听成功不代表上游可用。")
             helpItem("shield", "DNS 自动保护", "新策略启用前检查系统默认解析器，并经小火箭虚拟 DNS 查询 example.com。发现其他解析器会暂缓切换，原策略继续生效。请移除其他 VPN 的 DNS 配置后重连，再点击重新检查。此项不修改系统 DNS，不保证小火箭的上游或其他应用的解析路径。")
             helpItem("link", "VPN 与 DDNS", "手动输入 DDNS 域名后，管理期间每分钟查询公网 IPv4。只使用小火箭虚拟 DNS，不回退。若返回虚拟 IP，请手动添加公网 IPv4。VPN 按名称跟踪，仅在同名隧道唯一且支持该协议时维护路由。隧道不可用时移除本应用的对应路由，其他流量由系统选路。")
             helpItem("wifi", "插网线或切换 Wi-Fi 无需修改地址", "出口网卡可选“自动（优先有线）”或固定某块网卡（如 en0、en9）。IPv4 和 IPv6 可分别选择或暂停。管理时自动读取所选网卡的网关。同网段的目标走局域网，无需主机路由。")
@@ -731,6 +737,7 @@ private func sameHost(_ lhs: String, _ rhs: String) -> Bool {
 }
 
 struct StatusMenuView: View {
+    @ObservedObject private var relay = RelayModel.shared
     @ObservedObject var model: AppModel
     @Environment(\.openWindow) private var openWindow
 
@@ -739,6 +746,7 @@ struct StatusMenuView: View {
         Label(model.isEnabled ? "IP 白名单管理已开启" : "IP 白名单管理未开启", systemImage: model.isEnabled ? "checkmark.circle" : "pause.circle")
         Text("\(model.entries.filter(\.enabled).count) 个地址已勾选")
         Text("白名单外 IPv6 · " + (model.pauseIPv6 ? "已暂停" : model.publicPolicy.title))
+        Text("本地中转 · " + relay.badge)
         if model.dnsWarning { Text(model.dnsNotice) }
         if model.policyAttention { Label("请核对白名单外 IPv6 出口", systemImage: "exclamationmark.triangle") }
         if model.broadDefaultGateway != nil { Label("存在默认 IPv6 直连路由", systemImage: "exclamationmark.triangle") }

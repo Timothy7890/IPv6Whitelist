@@ -17,3 +17,5 @@ swiftc "${common[@]}" Sources/SocketClient.swift Sources/CommandRunner.swift Sou
 build/discovery-tests
 swiftc "${common[@]}" -parse-as-library Sources/{SSHImporter,NetbridgeSync,SocketClient,CommandRunner,WeChatDiscovery,ShadowDNS,DDNS,AppModel,SSHSyncModel}.swift SSHSyncTests/RefreshTests.swift -framework AppKit -framework Security -o build/refresh-tests
 build/refresh-tests
+swiftc -D RELAY_LOOPBACK_TEST "${common[@]}" Sources/CommandRunner.swift Sources/Relay.swift RelayTests/main.swift -o build/relay-tests
+python3 RelayTests/roundtrip.py build/relay-tests

@@ -11,7 +11,7 @@ xcrun swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx15.
 xcrun swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx15.0 \
   Sources/Models.swift Sources/IPv6.swift Sources/Interfaces.swift Sources/SSHImporter.swift \
   Sources/SocketClient.swift Sources/CommandRunner.swift Sources/WeChatDiscovery.swift Sources/ShadowDNS.swift Sources/DDNS.swift Sources/AppModel.swift \
-  Sources/NetbridgeSync.swift Sources/SSHSyncModel.swift Sources/SSHSyncViews.swift Sources/Views.swift Sources/AppEntry.swift \
+  Sources/NetbridgeSync.swift Sources/SSHSyncModel.swift Sources/SSHSyncViews.swift Sources/Relay.swift Sources/RelayView.swift Sources/Views.swift Sources/AppEntry.swift \
   -framework AppKit -framework SwiftUI -framework Security \
   -o "$app_bundle/Contents/MacOS/IPv6Whitelist"
 cp initial-whitelist.json "$app_bundle/Contents/Resources/initial-whitelist.json"
@@ -25,8 +25,8 @@ cat > "$app_bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.timo.IPv6Whitelist</string>
 <key>CFBundleExecutable</key><string>IPv6Whitelist</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.7.1</string>
-<key>CFBundleVersion</key><string>12</string>
+<key>CFBundleShortVersionString</key><string>1.8.0</string>
+<key>CFBundleVersion</key><string>13</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>CFBundleIconFile</key><string>AppIcon</string>
