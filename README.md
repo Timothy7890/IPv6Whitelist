@@ -71,6 +71,10 @@ xcrun swiftc Sources/Models.swift Sources/IPv6.swift Sources/Interfaces.swift So
 
 主要源码分工：`AppModel.swift` 管理状态与持久化；`HelperMain.swift` 管理权限边界和路由生命周期；`SocketClient.swift` 负责本地通信；`SSHImporter.swift` 与 `IPv6.swift` 负责配置导入和地址校验；`Views.swift`/`AppEntry.swift` 提供窗口与菜单栏。
 
+## 1.4.1：在添加 Host 时刷新设备
+
+在「SSH Config 更新 → 添加 Host」中，点击「B 端设备」右侧的「刷新」或按 `⌘R`，即可重新读取在线设备和地址。刷新不写入 SSH 配置，不修改白名单，保留已选 Host、跳板及搜索内容。设备或入口失效时请重新选择，读取失败时保留原列表。
+
 ## 1.4.0：选择出口网卡
 
 “出口网卡与网关”卡片右上角可以选择：

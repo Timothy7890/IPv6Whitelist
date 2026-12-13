@@ -76,6 +76,7 @@ final class SSHSyncModel: ObservableObject {
     let paths: SSHSyncPaths
     private let tokenStore: SSHSyncTokenStore
     private let settingsURL: URL
+    private let readTunnels: (String, String, String) async throws -> [NetbridgeTunnel]
     private let log: (String) -> Void
     private let syncWhitelist: ([String: [String]]) -> String?
     private var settingsWritable = true
@@ -84,10 +85,12 @@ final class SSHSyncModel: ObservableObject {
          tokenStore: SSHSyncTokenStore = KeychainTokenStore(),
          settingsURL: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/IPv6Whitelist/ssh-config-sync.json"),
+         readTunnels: @escaping (String, String, String) async throws -> [NetbridgeTunnel] = fetchNetbridgeTunnels,
          log: @escaping (String) -> Void,
          syncWhitelist: @escaping ([String: [String]]) -> String? = { _ in nil }) {
         self.paths = paths
         self.tokenStore = tokenStore
+        self.readTunnels = readTunnels
         self.settingsURL = settingsURL
         self.log = log
         self.syncWhitelist = syncWhitelist
@@ -171,15 +174,16 @@ final class SSHSyncModel: ObservableObject {
         }
     }
 
-    func refresh() async {
+    /// The editor refreshes only the device list so unsaved host and jump selections stay intact.
+    func refresh(reloadHosts: Bool = true) async {
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
+        if reloadHosts { reloadLocalState() }
         _ = await fetchDevices()
     }
 
     private func fetchDevices() async -> Bool {
-        reloadLocalState()
         guard let token = tokenStore.read() else {
             hasToken = false
             errorText = "还没有设置只读令牌。"
@@ -187,8 +191,8 @@ final class SSHSyncModel: ObservableObject {
         }
         hasToken = true
         do {
-            devices = groupNetbridgeDevices(try await fetchNetbridgeTunnels(
-                controller: settings.controllerURL, token: token, socksProxy: settings.socksProxy ?? "")
+            devices = groupNetbridgeDevices(try await readTunnels(
+                settings.controllerURL, token, settings.socksProxy ?? "")
             )
             lastFetched = Date()
             errorText = nil
@@ -355,6 +359,7 @@ final class SSHSyncModel: ObservableObject {
         isBusy = true
         defer { isBusy = false }
         noticeText = nil
+        reloadLocalState()
         guard await fetchDevices() else { return }
         guard includeStatus == .active else {
             errorText = "请先启用 SSH 配置中的 Include。"

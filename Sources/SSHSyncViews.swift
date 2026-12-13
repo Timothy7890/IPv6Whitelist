@@ -692,6 +692,7 @@ struct SSHMappingEditor: View {
     var editing: SSHJumpGroup? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var deviceID = ""
+    @State private var requestedRefresh = false
     @State private var alias = ""
     @State private var policy = SSHAddressPolicy.lanIPv4
     @State private var forwardID = ""
@@ -716,23 +717,70 @@ struct SSHMappingEditor: View {
 
     private var preview: String {
         guard let device else { return "—" }
+        if policy == .tunnelEntry && selectedForward == nil { return "请选择可用的入口" }
         let mapping = SSHMapping(keyID: device.keyID, deviceLabel: device.label, hostAlias: alias, policy: policy,
                                  forwardTarget: policy == .tunnelEntry ? selectedForward?.localAddress : nil,
                                  forwardNode: policy == .tunnelEntry ? selectedForward?.nodeID : nil)
         return resolveSSHTarget(mapping, device: device)?.display ?? "这台设备没有上报这类地址"
     }
 
+    private var devicePicker: some View {
+        LabeledContent("B 端设备") {
+            HStack(spacing: 8) {
+                Picker("B 端设备", selection: $deviceID) {
+                    // Keep a disconnected selection by ID. Do not silently bind to a different device.
+                    if !isNoRemote && device == nil {
+                        Text(deviceID.isEmpty ? "请选择设备" : "所选设备已离线，请重新选择").tag(deviceID)
+                    }
+                    ForEach(sync.devices) { Text($0.label).tag($0.keyID) }
+                    if !sync.devices.isEmpty { Divider() }
+                    Text(sshJumpOnlyLabel).tag(Self.noRemoteID)
+                }
+                .labelsHidden()
+                .frame(maxWidth: .infinity)
+                Button {
+                    guard !sync.isBusy else { return }
+                    requestedRefresh = true
+                    error = nil
+                    Task { await sync.refresh(reloadHosts: false) }
+                } label: {
+                    if sync.isBusy {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.small)
+                            Text("刷新中")
+                        }
+                    } else {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                    }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .fixedSize()
+                .disabled(sync.isBusy || !sync.hasToken)
+                .help(sync.hasToken ? "重新读取在线设备和地址（⌘R），不写入 SSH 配置" : "请先在主页面设置只读令牌")
+                .accessibilityLabel("刷新 B 端设备")
+            }
+        }
+    }
+
+    @ViewBuilder private var refreshStatus: some View {
+        if requestedRefresh && !sync.isBusy {
+            if let problem = sync.errorText {
+                Text("刷新失败：\(problem)").foregroundStyle(.orange)
+                    .lineLimit(2).help(problem)
+            } else if sync.devices.isEmpty {
+                Text("已刷新，当前没有在线设备").foregroundStyle(.secondary)
+            } else {
+                Label("已刷新 · \(sync.devices.count) 台在线", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(UITheme.accent)
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(editing == nil ? "添加 Host" : "编辑组合").font(.title2.weight(.bold))
             Form {
-                if editing == nil {
-                    Picker("B 端设备", selection: $deviceID) {
-                        ForEach(sync.devices) { Text($0.label).tag($0.keyID) }
-                        if !sync.devices.isEmpty { Divider() }
-                        Text(sshJumpOnlyLabel).tag(Self.noRemoteID)
-                    }
-                }
+                if editing == nil { devicePicker }
                 if isNoRemote {
                     LabeledContent("将写入") {
                         Text("只写入跳板，不更新地址").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -743,6 +791,9 @@ struct SSHMappingEditor: View {
                     }
                     if policy == .tunnelEntry {
                         Picker("netbridge 入口", selection: $forwardID) {
+                            if selectedForward == nil {
+                                Text(forwardID.isEmpty ? "请选择入口" : "原入口已失效，请重新选择").tag(forwardID)
+                            }
                             ForEach(device?.forwards ?? []) { Text($0.title).tag($0.id) }
                         }
                     }
@@ -766,6 +817,7 @@ struct SSHMappingEditor: View {
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
             HStack {
+                refreshStatus.font(.system(size: 11))
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(confirmTitle) {
@@ -782,7 +834,9 @@ struct SSHMappingEditor: View {
                     if error == nil { dismiss() }
                 }
                 .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
-                .disabled(isNoRemote ? checkedAliases.isEmpty || proxyJump == nil : device == nil || alias.isEmpty)
+                .disabled(sync.isBusy || (isNoRemote
+                    ? checkedAliases.isEmpty || proxyJump == nil
+                    : device == nil || alias.isEmpty || (policy == .tunnelEntry && selectedForward == nil)))
             }
         }
         .padding(24).frame(width: 520)
@@ -800,6 +854,9 @@ struct SSHMappingEditor: View {
         .onChange(of: deviceID) {
             selectDefaultForward()
             error = nil
+        }
+        .onChange(of: sync.devices) {
+            if forwardID.isEmpty { selectDefaultForward() }
         }
     }
 
