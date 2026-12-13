@@ -36,7 +36,7 @@ func isPhysicalInterfaceName(_ value: String) -> Bool {
 }
 
 func isValidInterfaceMode(_ value: String) -> Bool {
-    value == automaticInterfaceMode || isPhysicalInterfaceName(value)
+    value == automaticInterfaceMode || isPhysicalInterfaceName(value) || vpnLabel(value) != nil
 }
 
 private func addressBytes(_ value: String) -> [UInt8]? {
@@ -194,4 +194,61 @@ func pickIPv4Interface(mode: String, candidates: [NetInterface]) -> NetInterface
     let usable = candidates.filter { $0.hasIPv4 && $0.ipv4Gateway != nil }
     if mode == automaticInterfaceMode { return usable.first { !$0.isWiFi } ?? usable.first }
     return usable.first { $0.name == mode }
+}
+
+/// A persistent selection stores the VPN label, never the reusable utun number.
+/// Only an active point-to-point interface observed in ifconfig can reach route(8).
+func isTunnelName(_ name: String) -> Bool {
+    let digits = name.dropFirst(4)
+    return name.hasPrefix("utun") && (1...6).contains(digits.count) &&
+        digits.allSatisfy { $0.isASCII && $0.isNumber }
+}
+
+func vpnLabel(_ mode: String) -> String? {
+    guard mode.hasPrefix("vpn:") else { return nil }
+    let label = String(mode.dropFirst(4))
+    guard !label.isEmpty, label.utf8.count <= 192,
+          label == label.trimmingCharacters(in: .whitespacesAndNewlines),
+          !label.contains("\""), label.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+    return label
+}
+
+struct VPNInterface: Codable, Equatable, Identifiable {
+    let name: String
+    let label: String
+    let index: Int
+    let supports4: Bool
+    let supports6: Bool
+    var id: String { name }
+    var mode: String { "vpn:" + label }
+    var link: String { "link#\(index)" }
+}
+
+func discoverVPNs(_ blocks: [String: String]) -> [VPNInterface] {
+    blocks.compactMap { (name, block) -> VPNInterface? in
+        guard isTunnelName(name), let header = block.split(separator: "\n").first,
+              header.contains("<UP,"), header.contains("POINTOPOINT"), header.contains("RUNNING"),
+              let indexString = header.components(separatedBy: " index ").dropFirst().first?.split(separator: " ").first,
+              let index = Int(indexString), index > 0 else { return nil }
+        let lines = block.split(whereSeparator: \.isNewline)
+        let labels = lines.compactMap { line -> String? in
+            guard line.contains("domain:NetworkExtension type:VPN "),
+                  let part = line.range(of: "desc:\"VPN: "), line.hasSuffix("\"") else { return nil }
+            return vpnLabel("vpn:" + String(line[part.upperBound...].dropLast()))
+        }
+        guard labels.count == 1 else { return nil }
+        let has4 = lines.contains { line in
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            return parts.count > 1 && parts[0] == "inet" && canonicalIPv4(String(parts[1])) != nil
+        }
+        return VPNInterface(name: name, label: labels[0], index: index, supports4: has4,
+                            supports6: !usableIPv6Prefixes(block).isEmpty)
+    }.sorted { $0.index < $1.index }
+}
+
+func selectedVPN(_ mode: String, ipv4: Bool, candidates: [VPNInterface]) -> VPNInterface? {
+    guard vpnLabel(mode) != nil else { return nil }
+    let matches = candidates.filter { $0.mode == mode }
+    guard matches.count == 1, let nic = matches.first, ipv4 ? nic.supports4 : nic.supports6 else { return nil }
+    return nic
 }

@@ -9,6 +9,7 @@ struct WhitelistEntry: Codable, Identifiable, Equatable {
     var automaticSource: String?
     var firstSeen: Date?
     var lastSeen: Date?
+    var useAliDNS: Bool? = nil
 
     var isIPv4: Bool { !address.contains(":") }
     var isWeChatAutomatic: Bool { automaticSource == "wechat" }
@@ -39,9 +40,10 @@ struct HelperStatus: Codable {
     // Protocol 2: chosen egress interface. wifiGateway then holds that
     // interface's router (the name is kept for compatibility).
     var protocolVersion: Int? = nil
-    var interfaceMode: String? = nil      // "auto" or en*
+    var interfaceMode: String? = nil      // "auto", en* or vpn:label
     var interface: String? = nil          // interface in use, nil while none qualifies
     var interfaces: [NetInterface]? = nil // physical candidates
+    var vpns: [VPNInterface]? = nil
     var ipv4Gateway: String? = nil
     var ipv4Interface: String? = nil
     var onLink: [String]? = nil           // whitelisted hosts on the same LAN: no route needed
@@ -52,7 +54,7 @@ struct HelperRequest: Codable {
     var addresses: [String]? = nil
     var gateway: String? = nil
     var ipv4Mode: String? = nil
-    var interface: String? = nil // "auto" or en*; enable/update only
+    var interface: String? = nil // "auto", en* or vpn:label; enable/update only
 }
 
 struct HelperResponse: Codable {
@@ -61,5 +63,5 @@ struct HelperResponse: Codable {
     var status: HelperStatus? = nil
 }
 
-let helperProtocolVersion = 3
+let helperProtocolVersion = 4
 func helperSocketPath(uid: UInt32) -> String { "/var/run/wifi-ipv6-\(uid)/control.sock" }

@@ -50,17 +50,19 @@ struct MainView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .tint(UITheme.accent)
         .sheet(isPresented: $showEditor) {
-            EntryEditorView(entry: editingEntry) { address, name in
+            EntryEditorView(entry: editingEntry) { address, name, ali in
                 if var entry = editingEntry {
                     if model.entries.contains(where: { $0.id != entry.id && sameHost($0.address, address) }) {
-                        return "这个 IP 地址已经在白名单中了。"
+                        return "这个地址已经在白名单中了。"
                     }
                     entry.address = address
                     entry.name = name
+                    entry.useAliDNS = ali ? true : nil
                     model.updateEntry(entry)
+                    if family != 0 { family = entry.isIPv4 ? 4 : 6 }
                     return nil
                 }
-                let result = model.addEntry(address: address, name: name)
+                let result = model.addEntry(address: address, name: name, useAliDNS: ali)
                 if result == nil {
                     search = ""
                     if family != 0 { family = address.contains(":") ? 6 : 4 }
@@ -180,7 +182,7 @@ struct MainView: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("IP 白名单").font(.system(size: 27, weight: .bold))
-                    Text("为指定服务器保留直连路径（有线或 Wi-Fi）")
+                    Text("为指定地址选择物理网卡或 VPN 隧道")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -275,7 +277,7 @@ struct MainView: View {
                 Text(model.statusText).lineLimit(1)
                 Spacer()
                 if !model.lastUpdatedText.isEmpty { Text(model.lastUpdatedText).foregroundStyle(.tertiary) }
-                Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                Button { model.refresh(forceDNS: true) } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.plain).help("刷新状态").disabled(model.isBusy)
             }
             .font(.system(size: 10)).foregroundStyle(.secondary)
@@ -321,10 +323,13 @@ struct MainView: View {
         let paused = ipv4 ? model.pauseIPv4 : model.pauseIPv6
         let mode = ipv4 ? model.ipv4Mode : model.interfaceMode
         let nic = ipv4 ? model.activeIPv4Interface : model.activeInterface
-        let gateway = ipv4 ? model.gateway4Text : model.gatewayText
+        let vpn = vpnLabel(mode)
+        let live = selectedVPN(mode, ipv4: ipv4, candidates: model.vpns)
+        let display = vpn == nil ? (nic.map { $0 + " · " } ?? "") + (ipv4 ? model.gateway4Text : model.gatewayText)
+            : (live?.name ?? "等待唯一可用隧道")
         return HStack(spacing: 8) {
             Text(label).font(.system(size: 11, weight: .semibold))
-            Text(paused ? "保留勾选，不维护路由" : (nic.map { $0 + " · " } ?? "") + gateway)
+            Text(paused ? "保留勾选，不维护路由" : display)
                 .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                 .lineLimit(1).minimumScaleFactor(0.75).textSelection(.enabled)
             Spacer(minLength: 0)
@@ -332,6 +337,8 @@ struct MainView: View {
                 Button { model.setInterfaceMode(automaticInterfaceMode, ipv4: ipv4) } label: {
                     pickerRow("自动（优先有线）", selected: !paused && mode == automaticInterfaceMode)
                 }
+                Divider()
+                Text("物理网卡")
                 ForEach(model.interfaces) { item in
                     let available = ipv4 ? item.hasIPv4 : item.hasIPv6
                     Button { model.setInterfaceMode(item.name, ipv4: ipv4) } label: {
@@ -340,11 +347,21 @@ struct MainView: View {
                     }.disabled(!available && mode != item.name)
                 }
                 Divider()
+                Text("VPN 隧道")
+                if model.vpns.isEmpty { Text("暂无已命名的 VPN") }
+                ForEach(model.vpns) { item in
+                    let available = selectedVPN(item.mode, ipv4: ipv4, candidates: model.vpns) != nil
+                    Button { model.setInterfaceMode(item.mode, ipv4: ipv4) } label: {
+                        pickerRow(item.name + " · " + item.label + (available ? "" : "（不可用或重名）"),
+                                  selected: !paused && mode == item.mode)
+                    }.disabled(!available)
+                }
+                Divider()
                 Button { model.setInterfaceMode("paused", ipv4: ipv4) } label: {
                     pickerRow("暂停 " + label, selected: paused)
                 }
             } label: {
-                Text(paused ? "已暂停" : mode == automaticInterfaceMode ? "自动" : mode)
+                Text(paused ? "已暂停" : mode == automaticInterfaceMode ? "自动" : String((vpn ?? mode).prefix(18)))
                     .font(.system(size: 11, weight: .medium))
             }
             .menuStyle(.borderlessButton).fixedSize().disabled(model.isBusy)
@@ -389,7 +406,7 @@ struct MainView: View {
                 }.labelsHidden().pickerStyle(.segmented).frame(width: 165)
                 HStack(spacing: 7) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.tertiary)
-                    TextField("搜索名称或 IP 地址", text: $search)
+                    TextField("搜索名称、IP 或域名", text: $search)
                         .textFieldStyle(.plain)
                     if !search.isEmpty {
                         Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
@@ -428,7 +445,7 @@ struct MainView: View {
             }
             Rectangle().fill(UITheme.line).frame(height: 1)
             HStack {
-                Text("IPv4 使用 /32，IPv6 使用 /128，仅对单个地址生效")
+                Text("IPv4 /32 · IPv6 /128 · DDNS 每分钟检查公网 IPv4")
                 Spacer()
                 Text("双击条目编辑")
             }
@@ -458,7 +475,7 @@ struct MainView: View {
                     Text(entry.name.isEmpty ? "未命名服务器" : entry.name)
                         .font(.system(size: 12, weight: .semibold)).lineLimit(1)
                     if !entry.sources.isEmpty {
-                        Text(entry.isWeChatAutomatic ? "微信自动" : entry.automaticSource == sshDynamicAutomaticSource ? "SSH 动态" : (entry.sources.contains(where: { $0.lowercased().contains("ssh") }) ? "SSH" : "手动"))
+                        Text(DNSQuery(entry) != nil ? "DDNS" : entry.isWeChatAutomatic ? "微信自动" : entry.automaticSource == sshDynamicAutomaticSource ? "SSH 动态" : (entry.sources.contains(where: { $0.lowercased().contains("ssh") }) ? "SSH" : "手动"))
                             .font(.system(size: 8, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 5).padding(.vertical, 2)
@@ -466,7 +483,8 @@ struct MainView: View {
                             .help(entry.sources.joined(separator: "\n"))
                     }
                 }
-                Text(entry.address)
+                Text(entry.address + (model.dnsSummary(entry).map { " → " + $0 } ?? ""))
+                    .help(entry.address + (model.dnsSummary(entry).map { " · " + $0 } ?? ""))
                     .font(.system(size: 11, weight: .regular, design: .monospaced))
                     .foregroundStyle(.secondary).lineLimit(1).textSelection(.enabled)
             }
@@ -481,7 +499,7 @@ struct MainView: View {
             .frame(maxWidth: 140, alignment: .trailing)
             Menu {
                 Button("编辑地址", systemImage: "pencil") { edit(entry) }
-                Button("复制 IP 地址", systemImage: "doc.on.doc") {
+                Button("复制地址", systemImage: "doc.on.doc") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(entry.address, forType: .string)
                 }
@@ -508,7 +526,7 @@ struct MainView: View {
     private func routeColor(_ status: String, enabled: Bool) -> Color {
         if !enabled { return .secondary }
         if status.contains("失败") || status.contains("错误") { return .red }
-        if status.contains("冲突") || status.contains("等待") || status.contains("无网关") { return .orange }
+        if ["使用缓存", "无公网 IPv4", "超出地址上限"].contains(status) || status.contains("冲突") || status.contains("等待") || status.contains("无网关") { return .orange }
         if model.isEnabled && (status == "已生效" || status.contains("Wi-Fi") || status.contains("直连")) { return UITheme.accent }
         return .secondary
     }
@@ -550,6 +568,7 @@ struct MainView: View {
                 VStack(alignment: .leading, spacing: 22) {
             helpItem("bubble.left.and.bubble.right", "微信 IPv6 自动维护", "每 3 秒读取微信及辅助进程的连接目标；微信未运行时每 15 秒检查。最多缓存 128 个动态地址，总白名单上限 256。关闭自动维护会撤销动态路由但保留缓存；手动条目保留。动态地址 7 天未出现且无连接时清理，停用条目不会自动恢复。")
             helpItem("network", "自动发现的范围", "可能包括微信内打开的网站。规则按目标 IP 对整台 Mac 生效。无法识别本地代理背后的目标，也不保证捕获极短连接或所有 UDP 目标。不会强制 IPv6；首次连接可能需要重试。只读取进程路径、连接地址和状态，不读取聊天内容。")
+            helpItem("link", "VPN 与 DDNS", "手动输入 DDNS 域名后，管理期间每分钟查询公网 IPv4。勾选阿里 DNS 会将该域名发送到阿里公共 DNS。VPN 按名称跟踪，仅在同名隧道唯一且支持该协议时维护路由。隧道不可用时移除本应用的对应路由，其他流量由系统选路。")
             helpItem("wifi", "插网线或切换 Wi-Fi 无需修改地址", "出口网卡可选“自动（优先有线）”或固定某块网卡（如 en0、en9）。IPv4 和 IPv6 可分别选择或暂停。管理时自动读取所选网卡的网关。同网段的目标走局域网，无需主机路由。")
             helpItem("lock.shield", "白名单地址会看到你的真实出口", "通过物理网卡直连时，目标服务器可以看到该网络的出口 IP。移除默认直连路由不会自动启用代理；Shadowrocket 未配置好时，白名单外 IPv6 可能不可用。")
             helpItem("doc.on.doc", "系统 HTTP 代理需要额外规则", "使用系统 HTTP/HTTPS 代理的应用会先将请求交给 Shadowrocket，单靠主机路由不能强制这些请求直连。点击“复制 Shadowrocket 直连规则”，将 DIRECT 规则加入其配置，并放在其他可能先匹配的规则之前。")
@@ -577,10 +596,11 @@ struct MainView: View {
 
 private struct EntryEditorView: View {
     let entry: WhitelistEntry?
-    let save: (String, String) -> String?
+    let save: (String, String, Bool) -> String?
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var address = ""
+    @State private var useAliDNS = false
     @State private var error: String?
     @FocusState private var addressFocused: Bool
 
@@ -592,7 +612,7 @@ private struct EntryEditorView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(entry == nil ? "添加直连地址" : "编辑直连地址")
                         .font(.system(size: 21, weight: .bold))
-                    Text("通过所选物理网卡直连这个 IP 地址。")
+                    Text("通过所选网卡或 VPN 隧道维护主机路由。")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
             }
@@ -601,12 +621,19 @@ private struct EntryEditorView: View {
                 TextField("例如：工作服务器", text: $name).textFieldStyle(.roundedBorder).controlSize(.large)
             }
             VStack(alignment: .leading, spacing: 8) {
-                Text("IPv4 或 IPv6 地址").font(.system(size: 12, weight: .medium))
-                TextField("203.0.113.8 或 2001:db8::1", text: $address)
+                Text("IP 地址或 DDNS 域名").font(.system(size: 12, weight: .medium))
+                TextField("203.0.113.8、2001:db8::1 或 vpn.example.com", text: $address)
                     .font(.system(size: 13, design: .monospaced))
                     .textFieldStyle(.roundedBorder).controlSize(.large).focused($addressFocused)
-                Text("可带 /32 或 /128。添加 WireGuard 对端时只填写 IP，不含端口。")
+                Text("单个 IP 可带 /32 或 /128。域名只解析公网 IPv4，请省略端口。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
+                if canonicalDomain(address) != nil {
+                    Toggle("通过阿里公共 DNS 查询此域名（HTTPS）", isOn: $useAliDNS)
+                        .toggleStyle(.checkbox).font(.system(size: 12))
+                    Text(useAliDNS ? "管理期间会向阿里公共 DNS 发送此域名，不需要账号或密钥。" :
+                         "默认使用系统 DNS。如代理返回虚拟地址，可勾选上方选项。")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
             }
             if let error {
                 Label(error, systemImage: "exclamationmark.circle.fill")
@@ -631,23 +658,24 @@ private struct EntryEditorView: View {
         .onAppear {
             name = entry?.name ?? ""
             address = entry?.address ?? ""
+            useAliDNS = entry?.useAliDNS == true
             addressFocused = true
         }
     }
 
     private func commit() {
         let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let normalized = canonicalHost(value) else {
-            error = "请输入单个 IPv4 或 IPv6 地址，不接受端口、网段、链路本地、回环或多播地址。"
+        guard let normalized = canonicalTarget(value) else {
+            error = "请输入单个 IPv4、IPv6 或完整域名，不含端口或网址前缀。"
             return
         }
-        error = save(normalized, name.trimmingCharacters(in: .whitespacesAndNewlines))
+        error = save(normalized, name.trimmingCharacters(in: .whitespacesAndNewlines), useAliDNS && canonicalDomain(normalized) != nil)
         if error == nil { dismiss() }
     }
 }
 
 private func sameHost(_ lhs: String, _ rhs: String) -> Bool {
-    if let left = canonicalHost(lhs), let right = canonicalHost(rhs) { return left == right }
+    if let left = canonicalTarget(lhs), let right = canonicalTarget(rhs) { return left == right }
     return lhs == rhs
 }
 
@@ -668,7 +696,7 @@ struct StatusMenuView: View {
             openWindow(id: "main")
             NSApp.activate(ignoringOtherApps: true)
         }.keyboardShortcut("o", modifiers: .command)
-        Button("刷新状态") { model.refresh() }.disabled(model.isBusy)
+        Button("刷新状态") { model.refresh(forceDNS: true) }.disabled(model.isBusy)
         Divider()
         Button("退出 Wi-Fi 出口管理") { NSApp.terminate(nil) }.keyboardShortcut("q", modifiers: .command)
     }

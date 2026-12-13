@@ -49,10 +49,55 @@ final class AppModel: ObservableObject {
     private var needsRouteSync = false
     private var discoveryURL: URL { dataDirectory.appendingPathComponent("wechat-discovery.json") }
     var automaticWeChatCount: Int { entries.filter(\.isWeChatAutomatic).count }
-    private var effectiveAddresses: [String] {
+    @Published private(set) var vpns: [VPNInterface] = []
+    @Published private(set) var dnsResults: [DNSQuery: DNSResult] = [:]
+    private var resolving = Set<DNSQuery>()
+    private var selectedEntries: [WhitelistEntry] {
         entries.filter {
             $0.enabled && !($0.isIPv4 ? pauseIPv4 : pauseIPv6) && (!$0.isWeChatAutomatic || weChatEnabled)
-        }.map(\.address)
+        }
+    }
+
+    private var effectiveAddresses: [String] { expandedHosts(selectedEntries, cache: dnsResults) }
+
+    func dnsSummary(_ entry: WhitelistEntry) -> String? {
+        guard let query = DNSQuery(entry) else { return nil }
+        let provider = query.aliDNS ? "阿里 DNS" : "系统 DNS"
+        guard let value = dnsResults[query], !value.addresses.isEmpty else { return provider }
+        return provider + " · " + value.addresses.joined(separator: ", ")
+    }
+
+    // Resolve at most four names at once outside the UI and privileged processes.
+    // A late reply must never re-enable a removed, paused, or edited entry.
+    private func refreshDNS(force: Bool = false) {
+        guard isEnabled, !shuttingDown else { return }
+        let active = Set(selectedEntries.compactMap { DNSQuery($0) })
+        if !Set(dnsResults.keys).isSubset(of: active) {
+            dnsResults = dnsResults.filter { active.contains($0.key) }
+        }
+        if force {
+            for key in Array(dnsResults.keys) { dnsResults[key]?.nextCheck = .distantPast }
+        }
+        let due = active.filter { !resolving.contains($0) && (dnsResults[$0]?.nextCheck ?? .distantPast) <= Date() }
+            .sorted { (dnsResults[$0]?.nextCheck ?? .distantPast) < (dnsResults[$1]?.nextCheck ?? .distantPast) }
+        for query in due.prefix(max(0, 4 - resolving.count)) {
+            resolving.insert(query)
+            Task {
+                let answers = await Task.detached(priority: .utility) { query.resolve() }.value
+                resolving.remove(query)
+                guard isEnabled, !shuttingDown, selectedEntries.contains(where: { DNSQuery($0) == query }) else { return }
+                let previous = effectiveAddresses
+                var value = dnsResults[query] ?? DNSResult()
+                let wasFailing = value.failed
+                value.update(answers, now: Date())
+                dnsResults[query] = value
+                if value.failed && !wasFailing { log("DDNS 未解析到公网 IPv4，稍后重试 " + query.host) }
+                if previous != effectiveAddresses {
+                    log("DDNS 更新 " + query.host + " → " + (value.addresses.isEmpty ? "缓存已过期" : value.addresses.joined(separator: ", ")))
+                    syncEntries()
+                } else if let status = lastStatus { display(status) }
+            }
+        }
     }
 
     private let service = RouteService()
@@ -98,7 +143,7 @@ final class AppModel: ObservableObject {
     private func normalized(_ values: [WhitelistEntry]) -> [WhitelistEntry] {
         var seen = Set<String>()
         return values.compactMap { entry in
-            guard let address = canonicalHost(entry.address), seen.insert(address).inserted else { return nil }
+            guard let address = canonicalTarget(entry.address), seen.insert(address).inserted else { return nil }
             var entry = entry
             entry.address = address
             return entry
@@ -124,15 +169,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func addEntry(address: String, name: String) -> String? {
-        guard let canonical = canonicalHost(address) else {
-            return "请输入单个 IPv4 或 IPv6 地址，可带 /32 或 /128，请勿填写端口。"
+    func addEntry(address: String, name: String, useAliDNS: Bool = false) -> String? {
+        guard let canonical = canonicalTarget(address) else {
+            return "请输入单个 IPv4、IPv6 或 DDNS 域名，不含端口。"
         }
         guard entries.count < 256 else { return "白名单最多支持 256 个地址。" }
-        guard !entries.contains(where: { $0.address == canonical }) else { return "这个 IP 已经在白名单中。" }
+        guard !entries.contains(where: { $0.address == canonical }) else { return "这个地址已经在白名单中。" }
         let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let prior = entries
-        entries.append(WhitelistEntry(address: canonical, name: label.isEmpty ? "手动添加" : label, sources: ["手动添加"]))
+        entries.append(WhitelistEntry(address: canonical, name: label.isEmpty ? "手动添加" : label, sources: ["手动添加"], useAliDNS: useAliDNS ? true : nil))
         entries = normalized(entries)
         guard saveEntries() else { entries = prior; return lastError }
         log("添加 \(label.isEmpty ? canonical : label)")
@@ -141,12 +186,12 @@ final class AppModel: ObservableObject {
     }
 
     func updateEntry(_ entry: WhitelistEntry) {
-        guard let canonical = canonicalHost(entry.address) else {
-            lastError = "请填写单个可路由的 IPv4 或 IPv6 地址。"
+        guard let canonical = canonicalTarget(entry.address) else {
+            lastError = "请填写 IPv4、IPv6 或 DDNS 域名。"
             return
         }
         guard !entries.contains(where: { $0.id != entry.id && $0.address == canonical }) else {
-            lastError = "这个 IP 已存在于其他白名单条目。"
+            lastError = "这个地址已存在于其他白名单条目。"
             return
         }
         guard let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
@@ -226,6 +271,7 @@ final class AppModel: ObservableObject {
 
     private func syncEntries() {
         needsRouteSync = true
+        refreshDNS()
         guard helperReady else { refresh(); return }
         if syncingEntries { syncAgain = true; return }
         syncingEntries = true
@@ -245,7 +291,7 @@ final class AppModel: ObservableObject {
 
     func activate() {
         guard !isBusy else { return }
-        guard !effectiveAddresses.isEmpty || (weChatEnabled && !pauseIPv6) else { lastError = "请先勾选地址，确认对应的 IPv4 或 IPv6 出口未暂停。"; return }
+        guard !selectedEntries.isEmpty || (weChatEnabled && !pauseIPv6) else { lastError = "请先勾选地址，确认对应的 IPv4 或 IPv6 出口未暂停。"; return }
         isBusy = true
         lastError = nil
         statusText = "正在准备路由服务，请完成 macOS 管理员授权…"
@@ -254,6 +300,7 @@ final class AppModel: ObservableObject {
                 try await ensureHelper()
                 let response = try await service.request(HelperRequest(command: "enable", addresses: effectiveAddresses, ipv4Mode: ipv4Mode, interface: interfaceMode))
                 accept(response)
+                refreshDNS(force: true)
                 if response.ok { log("已启用白名单；每 3 秒自动检查出口网卡与网关") }
                 nextDiscovery = .distantPast
             } catch { report(error.localizedDescription) }
@@ -268,6 +315,7 @@ final class AppModel: ObservableObject {
             do {
                 let response = try await service.request(HelperRequest(command: "disable"))
                 accept(response)
+                if !isEnabled { dnsResults.removeAll() }
                 if response.ok { log("已停用并清理本应用管理的主机路由") }
             } catch { report(error.localizedDescription) }
             isBusy = false
@@ -295,6 +343,7 @@ final class AppModel: ObservableObject {
 
     /// Human-readable name for a mode or interface ("en9 · AX88179B").
     func interfaceTitle(_ name: String) -> String {
+        if let label = vpnLabel(name) { return label }
         if name == automaticInterfaceMode { return "自动（优先有线）" }
         if let found = interfaces.first(where: { $0.name == name }) { return "\(name) · \(found.label)" }
         return name
@@ -375,18 +424,20 @@ final class AppModel: ObservableObject {
         throw LocalServiceError.unavailable("授权已完成，但路由服务没有启动。请查看应用日志并重试。")
     }
 
-    func refresh() {
+    func refresh(forceDNS: Bool = false) {
         guard !refreshing, !isBusy, !shuttingDown else { return }
         refreshing = true
         Task {
             if let response = try? await service.request(HelperRequest(command: "status")),
                response.status?.protocolVersion == helperProtocolVersion {
                 accept(response)
+                refreshDNS(force: forceDNS)
                 if needsRouteSync && !syncingEntries { syncEntries() }
             } else {
                 if helperReady && isEnabled { log("与路由服务失去联系；辅助程序会在心跳超时后清理路由") }
                 helperReady = false
                 isEnabled = false
+                if !dnsResults.isEmpty { dnsResults.removeAll() }
                 let status = await Task.detached { Self.readOnlyStatus() }.value
                 display(status)
             }
@@ -397,8 +448,10 @@ final class AppModel: ObservableObject {
     nonisolated private static func readOnlyStatus() -> HelperStatus {
         var status = HelperStatus()
         // Interfaces for the picker while the helper isn't running (no routers).
+        let snapshot = LocalCommand.run("/sbin/ifconfig", ["-v"]).output
+        status.vpns = discoverVPNs(parseIfconfigBlocks(snapshot))
         status.interfaces = discoverInterfaces(
-            ifconfig: LocalCommand.run("/sbin/ifconfig", []).output,
+            ifconfig: snapshot,
             hardwarePorts: LocalCommand.run("/usr/sbin/networksetup", ["-listallhardwareports"]).output)
         let table = LocalCommand.run("/usr/sbin/netstat", ["-rn", "-f", "inet6"]).output
         for line in table.split(separator: "\n") {
@@ -423,7 +476,9 @@ final class AppModel: ObservableObject {
 
     private func display(_ status: HelperStatus) {
         if let previous = lastStatus, previous.wifiGateway != status.wifiGateway || previous.interface != status.interface {
-            if let gateway = status.wifiGateway {
+            if let label = vpnLabel(interfaceMode) {
+                log("IPv6 隧道 " + label + " · " + (status.interface ?? "等待连接"))
+            } else if let gateway = status.wifiGateway {
                 log("IPv6 出口网卡 \(status.interface ?? "en0")，网关 \(gateway)")
             } else {
                 log("所选网卡当前没有 IPv6 网关，暂停添加 IPv6 路由")
@@ -434,6 +489,7 @@ final class AppModel: ObservableObject {
             log("IPv4 出口网卡 \(device)，网关 \(gateway)")
         }
         if let found = status.interfaces { interfaces = found }
+        vpns = status.vpns ?? []
         activeInterface = status.interface
         activeIPv4Interface = status.ipv4Interface
         let hasIPv4Targets = entries.contains { $0.isIPv4 && $0.enabled }
@@ -445,12 +501,29 @@ final class AppModel: ObservableObject {
         if firstConnection && status.enabled { syncEntries() }
         gatewayText = status.wifiGateway ?? "未发现 IPv6 网关"
         let active = Set(status.activeRoutes.map(\.address))
+        let requested = Set(effectiveAddresses)
         var nextRouteStatus: [String: String] = [:]
         for entry in entries {
             if !entry.enabled { nextRouteStatus[entry.address] = "未勾选" }
             else if (entry.isIPv4 ? pauseIPv4 : pauseIPv6) { nextRouteStatus[entry.address] = "已暂停" }
             else if entry.isWeChatAutomatic && !weChatEnabled { nextRouteStatus[entry.address] = "自动维护已暂停" }
-            else if active.contains(entry.address) { nextRouteStatus[entry.address] = "直连中" }
+            else if let query = DNSQuery(entry), status.enabled {
+                let answer = dnsResults[query]
+                let hosts = answer?.addresses ?? []
+                let state: String
+                if hosts.isEmpty { state = answer?.failed == true ? "无公网 IPv4" : "正在解析" }
+                else if !Set(hosts).isSubset(of: requested) { state = "超出地址上限" }
+                else if status.conflicts.contains(where: { msg in hosts.contains { msg.hasSuffix("：" + $0) } }) { state = "路由冲突" }
+                else if !Set(hosts).isSubset(of: active.union(onLink)) {
+                    state = status.ipv4Gateway == nil ? "等待 IPv4" : "待应用"
+                } else if answer?.failed == true { state = "使用缓存" }
+                else { state = "已生效" }
+                nextRouteStatus[entry.address] = state
+            }
+            else if active.contains(entry.address) {
+                let mode = entry.isIPv4 ? ipv4Mode : interfaceMode
+                nextRouteStatus[entry.address] = vpnLabel(mode) == nil ? "直连中" : "已生效"
+            }
             else if status.enabled && onLink.contains(entry.address) { nextRouteStatus[entry.address] = "同网段直连" }
             else if status.conflicts.contains(where: { $0.hasSuffix("：" + entry.address) }) { nextRouteStatus[entry.address] = "路由冲突" }
             else if status.enabled && entry.isIPv4 && status.ipv4Gateway == nil { nextRouteStatus[entry.address] = "等待 IPv4" }
@@ -514,7 +587,7 @@ final class AppModel: ObservableObject {
         log("已复制 \(effectiveAddresses.count) 条 Shadowrocket 直连规则，请放在其他可能命中的规则之前")
         let alert = NSAlert()
         alert.messageText = "直连规则已复制"
-        alert.informativeText = "将这些规则粘贴到 Shadowrocket 当前配置的 [Rule] 区段顶部。使用系统 HTTP/HTTPS 代理的应用，也需要对应的 DIRECT 规则。\n\n这些规则适用于按配置分流。全局代理模式下请单独核对实际出口。"
+        alert.informativeText = "将这些规则粘贴到 Shadowrocket 当前配置的 [Rule] 区段顶部。使用系统 HTTP/HTTPS 代理的应用，也需要对应的 DIRECT 规则。\n\nDDNS 仅复制当前已解析的 IP，地址变更后请重新复制。这些规则适用于按配置分流。全局代理模式下请单独核对实际出口。"
         alert.addButton(withTitle: "知道了")
         alert.runModal()
     }

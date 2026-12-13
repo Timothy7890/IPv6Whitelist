@@ -33,8 +33,8 @@ let json = """
   "public_address":"8.136.105.252:20091","active_connections":0,"created_at":"2026-11-05T04:15:43.123456Z",
   "device_address_info":[
    {"ip":"192.168.31.254","kind":"lan-ipv4","label":"小米局域网","primary":true},
-   {"ip":"240e:390:705c:3000::539","kind":"public-ipv6","label":"公网 IPv6-短","primary":true},
-   {"ip":"240e:390:705c:3000:6c5f:1aa0:fc82:647b","kind":"public-ipv6","label":"公网 IPv6","primary":false}]},
+   {"ip":"2001:db8:3:2::539","kind":"public-ipv6","label":"公网 IPv6-短","primary":true},
+   {"ip":"2001:db8:3:2:100:200:300:400","kind":"public-ipv6","label":"公网 IPv6","primary":false}]},
  {"id":"t2","key_id":"k1","client_label":"WIN-5070","client_address":"1.1.1.1:1","local_address":"127.0.0.1:15900",
   "public_address":"8.136.105.252:20012","active_connections":0,"created_at":"2026-11-05T04:15:45Z"},
  {"id":"t3","key_id":"k2","client_label":"LXZ-606","client_address":"2.2.2.2:2","local_address":"127.0.0.1:22",
@@ -58,13 +58,13 @@ let multiNodeJSON = """
  {"id":"a","node_id":"ali","key_id":"k9","client_label":"Starry","client_address":"1.1.1.1:1","local_address":"127.0.0.1:22",
   "public_address":"8.136.105.252:20011","active_connections":0,"created_at":"2026-11-05T04:15:43Z"},
  {"id":"h","node_id":"home-1","key_id":"k9","client_label":"Starry","client_address":"1.1.1.1:2","local_address":"127.0.0.1:22",
-  "public_address":"home-1.xin0930.xyz:20100","access_address":"[240e:390:7052:7ce0::1]:20100",
+  "public_address":"home-1.example.org:20100","access_address":"[2001:db8:2:1::1]:20100",
   "active_connections":0,"created_at":"2026-11-05T04:15:44Z"},
  {"id":"s","node_id":"home-2","key_id":"k9","client_label":"Starry","client_address":"1.1.1.1:3","local_address":"127.0.0.1:22",
-  "public_address":"home-2.xin0930.xyz:20200","access_address":"[240e:390:7052:7ce0::2]:20200","access_stale":true,
+  "public_address":"home-2.example.org:20200","access_address":"[2001:db8:2:1::2]:20200","access_stale":true,
   "active_connections":0,"created_at":"2026-11-05T04:15:45Z"},
  {"id":"n","node_id":"home-3","key_id":"k9","client_label":"Starry","client_address":"1.1.1.1:4","local_address":"127.0.0.1:22",
-  "public_address":"home-3.xin0930.xyz:20300","access_stale":true,"active_connections":0,"created_at":"2026-11-05T04:15:46Z"}
+  "public_address":"home-3.example.org:20300","access_stale":true,"active_connections":0,"created_at":"2026-11-05T04:15:46Z"}
 ]
 """
 let starry = groupNetbridgeDevices(try JSONDecoder().decode([NetbridgeTunnel].self, from: Data(multiNodeJSON.utf8)))[0]
@@ -74,12 +74,12 @@ func onNode(_ node: String?) -> SSHMapping {
     SSHMapping(keyID: "k9", deviceLabel: "Starry", hostAlias: "s", policy: .tunnelEntry, forwardTarget: "127.0.0.1:22", forwardNode: node)
 }
 require(resolveSSHTarget(onNode("ali"), device: starry) == SSHTarget(hostName: "8.136.105.252", port: 20011), "ali entry")
-require(resolveSSHTarget(onNode("home-1"), device: starry) == SSHTarget(hostName: "240e:390:7052:7ce0::1", port: 20100), "resolved IPv6 is used, not the domain")
-require(resolveSSHTarget(onNode("home-2"), device: starry) == SSHTarget(hostName: "240e:390:7052:7ce0::2", port: 20200), "last known address stays usable")
+require(resolveSSHTarget(onNode("home-1"), device: starry) == SSHTarget(hostName: "2001:db8:2:1::1", port: 20100), "resolved IPv6 is used, not the domain")
+require(resolveSSHTarget(onNode("home-2"), device: starry) == SSHTarget(hostName: "2001:db8:2:1::2", port: 20200), "last known address stays usable")
 require(starry.forwards[2].stale && starry.forwards[2].title.contains("解析失败"), "a failed lookup is shown")
-require(resolveSSHTarget(onNode("home-3"), device: starry) == SSHTarget(hostName: "home-3.xin0930.xyz", port: 20300), "unresolved falls back to the node's own entry")
+require(resolveSSHTarget(onNode("home-3"), device: starry) == SSHTarget(hostName: "home-3.example.org", port: 20300), "unresolved falls back to the node's own entry")
 require(resolveSSHTarget(onNode("gone"), device: starry) == nil, "a node that is down does not move the Host elsewhere")
-require(starry.forwards[1].title == "home-1 · 22 → [240e:390:7052:7ce0::1]:20100", "entry title")
+require(starry.forwards[1].title == "home-1 · 22 → [2001:db8:2:1::1]:20100", "entry title")
 var oldEntry = onNode(nil)
 let migrated = assigningDefaultForwardNode([oldEntry, SSHMapping(keyID: "k", deviceLabel: "d", hostAlias: "lan", policy: .lanIPv4)])
 require(migrated[0].forwardNode == "ali", "old tunnel mappings belong to ali")
@@ -96,7 +96,7 @@ func mapping(_ device: NetbridgeDevice, _ alias: String, _ policy: SSHAddressPol
 }
 require(resolveSSHTarget(mapping(lxz, "a", .lanIPv4), device: lxz) == SSHTarget(hostName: "10.195.66.203"), "LAN IPv4")
 require(resolveSSHTarget(mapping(lxz, "a", .publicIPv6), device: lxz) == nil, "no IPv6 reported")
-require(resolveSSHTarget(mapping(win, "a", .publicIPv6), device: win) == SSHTarget(hostName: "240e:390:705c:3000::539"), "primary IPv6 only")
+require(resolveSSHTarget(mapping(win, "a", .publicIPv6), device: win) == SSHTarget(hostName: "2001:db8:3:2::539"), "primary IPv6 only")
 require(resolveSSHTarget(mapping(win, "a", .tunnelEntry, forward: "127.0.0.1:22"), device: win) == SSHTarget(hostName: "8.136.105.252", port: 20091), "tunnel entry")
 require(resolveSSHTarget(mapping(win, "a", .tunnelEntry, forward: "127.0.0.1:9"), device: win) == nil, "unknown forward")
 // Proxy addresses are never picked even if a report marks them primary.
@@ -147,7 +147,7 @@ for preset in socksProxyPresets {
 // Filtering.
 let filterHosts = [
     SSHEffectiveHost(alias: "LXZ-606", hostName: "10.195.66.203"),
-    SSHEffectiveHost(alias: "WIN-5070-ipv6", hostName: "240e:390:705c:3000::539"),
+    SSHEffectiveHost(alias: "WIN-5070-ipv6", hostName: "2001:db8:3:2::539"),
     SSHEffectiveHost(alias: "WIN-5070-frp", hostName: "8.136.105.252", port: 20091),
 ]
 func aliases(_ query: String) -> [String] { filterSSHHosts(filterHosts, query: query).map(\.alias) }

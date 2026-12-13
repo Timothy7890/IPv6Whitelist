@@ -3,7 +3,7 @@ import Darwin
 
 // This executable is a short-lived, explicitly authorized route controller. It
 // never accepts shell commands, file paths or CIDR ranges; the only interface
-// input is "auto" or a physical en* name (see Interfaces.swift).
+// input is "auto", an en* name or a VPN label resolved from the live system.
 private let maximumRequestBytes = 65_536
 private let maximumAddresses = 256
 private let subprocessTimeout: TimeInterval = 3
@@ -122,6 +122,12 @@ private func currentWiFiGateway(routes: [RouteRecord], ifconfig: String, scopedR
 }
 
 private func isOwnedMatch(_ route: RouteRecord, address: String, gateway: String, interface: String = "en0") -> Bool {
+    if isTunnelName(interface) {
+        return routeAddress(route.destination) == address && route.interface == interface &&
+            route.gateway == gateway && (gateway.hasPrefix("link#") || gateway == interface) &&
+            route.flags.contains("H") && route.flags.contains("S") &&
+            route.flags.allSatisfy { !"GIRB".contains($0) }
+    }
     let router = address.contains(":") ? canonicalGateway(route.gateway, interface: interface) : canonicalIPv4(route.gateway)
     return isPhysicalInterfaceName(interface) && routeAddress(route.destination) == address &&
     route.interface == interface && router == gateway && route.flags.contains("S") &&
@@ -219,6 +225,14 @@ private final class RouteController {
 
     // Route ownership is retained only while the exact static, unscoped host
     // route we installed is still present. Existing routes are never adopted.
+    private func hostCommand(_ action: String, address: String, interface: String, gateway: String) -> [String] {
+        var args = ["-n", action, address.contains(":") ? "-inet6" : "-inet", "-host", address]
+        if isTunnelName(interface) { args += ["-interface", interface] }
+        else { args.append(gateway) }
+        if action == "add" { args.append("-static") }
+        return args
+    }
+
     private func deleteOwned(_ address: String, gateway: String) throws {
         let interface = ownedInterfaces[address] ?? gatewayZone(gateway) ?? "en0"
         let ipv4 = !address.contains(":")
@@ -229,7 +243,7 @@ private final class RouteController {
             if !exact.isEmpty { throw helperError("路由已被其他程序修改，已停止管理：\(address)") }
             return
         }
-        let result = run("/sbin/route", ["-n", "delete", ipv4 ? "-inet" : "-inet6", "-host", address, gateway])
+        let result = run("/sbin/route", hostCommand("delete", address: address, interface: interface, gateway: gateway))
         let remaining = try snapshot(ipv4: ipv4)
         if !remaining.contains(where: { isOwnedMatch($0, address: address, gateway: gateway, interface: interface) }) {
             forget(address)
@@ -251,9 +265,13 @@ private final class RouteController {
                 if !exact.isEmpty { conflicts.append("已有路由由其他程序管理：\(address)") }
                 continue
             }
-            if !enabled || !desired.contains(address) || onLink.contains(address) ||
-                routeNetworkChanged(oldGateway: oldGateway, oldFingerprint: ownedFingerprints[address],
-                                    gateway: gateway, fingerprint: fingerprint) {
+            // A tunnel's fingerprint already includes the link index. Its route
+            // may display the device name instead of that index in netstat.
+            let changed = isTunnelName(oldInterface)
+                ? fingerprint == nil || fingerprint != ownedFingerprints[address]
+                : routeNetworkChanged(oldGateway: oldGateway, oldFingerprint: ownedFingerprints[address],
+                                      gateway: gateway, fingerprint: fingerprint)
+            if !enabled || !desired.contains(address) || onLink.contains(address) || changed {
                 do { try deleteOwned(address, gateway: oldGateway) }
                 catch { errors.append(error.localizedDescription) }
             }
@@ -264,7 +282,7 @@ private final class RouteController {
             for address in pending.sorted() {
                 var exact = exactUnscopedRoutes(routes, address: address)
                 if !exact.isEmpty {
-                    if !ipv4 && exact.count == 1 && isStrandedWiFiRoute(exact[0], address: address, currentGateway: gateway, routes: routes) {
+                    if !ipv4 && !isTunnelName(interface) && exact.count == 1 && isStrandedWiFiRoute(exact[0], address: address, currentGateway: gateway, routes: routes) {
                         if mutations >= 16 { continue }
                         // Recheck before deleting, never delete an ambiguous or changed rule.
                         routes = try snapshot(ipv4: ipv4)
@@ -293,8 +311,19 @@ private final class RouteController {
                     conflicts.append("保留已有主机路由，未覆盖：\(address)")
                     continue
                 }
+                // Never use a stale utun number after reconnection or renumbering.
+                if isTunnelName(interface) {
+                    let live = run("/sbin/ifconfig", ["-v", interface])
+                    guard live.status == 0, !live.timedOut,
+                          let current = selectedVPN(ipv4 ? ipv4Mode : interfaceMode, ipv4: ipv4,
+                                                    candidates: discoverVPNs(parseIfconfigBlocks(live.output))),
+                          current.name == interface, current.link == gateway else {
+                        errors.append("隧道已变化，等待重新识别")
+                        break
+                    }
+                }
                 mutations += 1
-                let result = run("/sbin/route", ["-n", "add", ipv4 ? "-inet" : "-inet6", "-host", address, gateway, "-static"])
+                let result = run("/sbin/route", hostCommand("add", address: address, interface: interface, gateway: gateway))
                 guard result.status == 0 && !result.timedOut else {
                     errors.append("添加路由失败：\(address)")
                     continue
@@ -303,7 +332,11 @@ private final class RouteController {
                 ownedFingerprints[address] = fingerprint
                 ownedInterfaces[address] = interface
                 routes = try snapshot(ipv4: ipv4)
-                if !routes.contains(where: { isOwnedMatch($0, address: address, gateway: gateway, interface: interface) }) {
+                // Darwin may display a direct link by device name or by link index.
+                if isTunnelName(interface), routes.contains(where: {
+                    isOwnedMatch($0, address: address, gateway: interface, interface: interface)
+                }) { owned[address] = interface }
+                if !routes.contains(where: { isOwnedMatch($0, address: address, gateway: owned[address] ?? gateway, interface: interface) }) {
                     forget(address)
                     errors.append("未能确认路由生效：\(address)")
                 }
@@ -324,7 +357,7 @@ private final class RouteController {
             } catch { errors.append(error.localizedDescription) }
             // Find every physical interface, the router of each one that has
             // IPv6, then the one to use ("auto": wired before Wi-Fi).
-            let allInterfaces = run("/sbin/ifconfig", [])
+            let allInterfaces = run("/sbin/ifconfig", ["-v"])
             let blocks = allInterfaces.status == 0 && !allInterfaces.timedOut ? parseIfconfigBlocks(allInterfaces.output) : [:]
             var physical = discoverInterfaces(ifconfig: allInterfaces.status == 0 ? allInterfaces.output : "",
                                                 hardwarePorts: currentHardwarePorts())
@@ -337,19 +370,22 @@ private final class RouteController {
                 }
             }
             let chosen = pickInterface(mode: interfaceMode, candidates: physical)
-            let interface = chosen?.name
-            let gateway = chosen?.gateway
+            let vpns = discoverVPNs(blocks)
+            let vpn6 = selectedVPN(interfaceMode, ipv4: false, candidates: vpns)
+            let interface = vpn6?.name ?? chosen?.name
+            let gateway = vpn6?.link ?? chosen?.gateway
             // No gateway/disconnected means no current fingerprint. Successful
             // stale-route removal below also forgets that route's fingerprint.
             // The interface name is part of it, so switching interfaces
             // recreates every route.
-            let fingerprint = chosen.flatMap { c in blocks[c.name].flatMap(usableWiFiIPv6Fingerprint).map { c.name + "|" + $0 } }
+            let fingerprint = vpn6.map { $0.mode + "|" + $0.name + "|" + $0.link } ?? chosen.flatMap { c in blocks[c.name].flatMap(usableWiFiIPv6Fingerprint).map { c.name + "|" + $0 } }
             // Hosts on the chosen interface's own LAN are reached directly
             // through its on-link prefix route; a host route would only send
             // them through the router.
             let onLink = Set(desired.filter { isOnLink($0, prefixes: chosen?.prefixes ?? []) })
 
             var mutations = 0
+            let vpn4 = selectedVPN(ipv4Mode, ipv4: true, candidates: vpns)
             var chosen4: NetInterface?
             var local4 = Set<String>()
             // Retire old /32 routes even after the last IPv4 entry is removed.
@@ -368,11 +404,11 @@ private final class RouteController {
                     local4 = Set(desired.filter { host in
                         !host.contains(":") && prefixes.contains { $0.contains(host) }
                     })
-                    let signature = chosen4.map { nic in
+                    let signature = vpn4.map { $0.mode + "|" + $0.name + "|" + $0.link } ?? chosen4.map { nic in
                         nic.name + "|" + prefixes.map { "\($0.address)/\($0.mask)" }.sorted().joined(separator: ",")
                     }
-                    try maintain(ipv4: true, initialRoutes: routes4, interface: chosen4?.name,
-                                 gateway: chosen4?.ipv4Gateway, fingerprint: signature, onLink: local4,
+                    try maintain(ipv4: true, initialRoutes: routes4, interface: vpn4?.name ?? chosen4?.name,
+                                 gateway: vpn4?.link ?? chosen4?.ipv4Gateway, fingerprint: signature, onLink: local4,
                                  mutations: &mutations, errors: &errors, conflicts: &conflicts)
                 } catch { errors.append(error.localizedDescription) }
             }
@@ -400,7 +436,8 @@ private final class RouteController {
                 broadDefaults: broadDefaults(routes), defaultIPv6Interface: primary,
                 updatedAt: Date().timeIntervalSince1970,
                 protocolVersion: helperProtocolVersion, interfaceMode: interfaceMode, interface: interface,
-                interfaces: physical, ipv4Gateway: chosen4?.ipv4Gateway, ipv4Interface: chosen4?.name,
+                interfaces: physical, vpns: vpns, ipv4Gateway: vpn4?.link ?? chosen4?.ipv4Gateway,
+                ipv4Interface: vpn4?.name ?? chosen4?.name,
                 onLink: onLink.union(local4).sorted())
         } catch {
             status.enabled = enabled
@@ -670,6 +707,7 @@ private func selfTest() throws {
     try check(directRule(target4) == "IP-CIDR,203.0.113.8/32,DIRECT,no-resolve" &&
               directRule(target6).contains("/128,"), "per-family copy rules")
 
+    var tunnelText = ""
     var router4 = "192.0.2.1", flags4 = "UGScg", linkUp = true, has6 = false
     var installed: [String: String] = [:], changes: [[String]] = []
     let fake = RouteController { tool, args in
@@ -680,7 +718,7 @@ private func selfTest() throws {
             return ok("en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n" +
                       "\tinet 192.0.2.7 netmask 0xffffff00 broadcast 192.0.2.255\n" +
                       (has6 ? "\tinet6 2001:db8::7 prefixlen 64\n" : "") +
-                      "\tstatus: " + (linkUp ? "active" : "inactive") + "\n")
+                      "\tstatus: " + (linkUp ? "active" : "inactive") + "\n" + tunnelText)
         case "/usr/sbin/netstat":
             let v4 = args.last == "inet"
             let defaults = v4 ? "default link#9 UCSg utun3\ndefault \(router4) \(flags4) en0\n" :
@@ -692,7 +730,9 @@ private func selfTest() throws {
         case "/sbin/route" where args.contains("-host"):
             changes.append(args)
             let dst = args[4], gw = args[5]
-            if args[1] == "add" { installed[dst] = "\(dst) \(gw) UGHS en0" }
+            if args[1] == "add", gw == "-interface", let i = Int(args[6].dropFirst(4)) {
+                installed[dst] = "\(dst) link#\(20 + i) UHS \(args[6])"
+            } else if args[1] == "add" { installed[dst] = "\(dst) \(gw) UGHS en0" }
             else if args[1] == "delete" { installed.removeValue(forKey: dst) }
             return ok("")
         default: return CommandResult(status: 1, output: "", timedOut: false)
@@ -743,6 +783,49 @@ private func selfTest() throws {
     try check(changes.allSatisfy { $0[3] == "-host" && $0[4] == ($0[2] == "-inet" ? target4 : target6) },
               "never edit a default route or LAN address")
 
+    func vpnBlock(_ number: Int, _ label: String = "Sample") -> String {
+        "utun\(number): flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280 index \(20 + number)\n" +
+        "\tinet6 fd00::2 prefixlen 128\n\tinet 10.20.30.1 --> 10.20.30.1 netmask 0xffffffff\n" +
+        "\tagent domain:NetworkExtension type:VPN flags:0x3 desc:\"VPN: \(label)\"\n"
+    }
+    let tunnelMode = "vpn:Sample"
+    try check(!isValidInterfaceMode("vpn:") && !isValidInterfaceMode("vpn:x\n") &&
+              !isTunnelName("utun1;ls") && !isTunnelName("utun") && isTunnelName("utun10"), "constrain tunnel identifiers")
+    let twins = discoverVPNs(parseIfconfigBlocks(vpnBlock(8) + vpnBlock(11)))
+    try check(twins.count == 2 && selectedVPN(tunnelMode, ipv4: false, candidates: twins) == nil,
+              "ambiguous names must not choose an arbitrary tunnel")
+    installed.removeAll()
+    changes.removeAll()
+    tunnelText = vpnBlock(8)
+    try fake.configure([target4,target6], ipv6: tunnelMode, ipv4: "en0")
+    fake.enabled = true
+    fake.reconcile()
+    try check(fake.status.error == nil && fake.status.interface == "utun8" &&
+              fake.status.ipv4Interface == "en0" && fake.status.activeRoutes.count == 2 &&
+              changes.last == ["-n","add","-inet6","-host",target6,"-interface","utun8","-static"],
+              "IPv4 stays on its physical router while IPv6 follows a named VPN")
+    fake.reconcile()
+    try check(changes.count == 2, "stable tunnel does not churn")
+    tunnelText = ""
+    fake.reconcile()
+    try check(installed[target6] == nil && installed[target4] != nil && fake.status.interface == nil &&
+              changes.last == ["-n","delete","-inet6","-host",target6,"-interface","utun8"],
+              "loss of VPN never creates physical fallback")
+    tunnelText = vpnBlock(8,"Other") + vpnBlock(10)
+    fake.reconcile()
+    try check(fake.status.interface == "utun10" && installed[target6]?.hasSuffix("utun10") == true,
+              "reconnect by name, not reused utun number")
+    try fake.configure([target4,target6], ipv6: tunnelMode, ipv4: tunnelMode)
+    fake.reconcile()
+    try check(fake.status.ipv4Interface == "utun10" && installed[target4]?.hasSuffix("utun10") == true,
+              "IPv4 can also select a named tunnel")
+    installed[target6] = "\(target6) link#99 UHS utun10"
+    fake.enabled = false
+    fake.reconcile()
+    try check(installed.count == 1 && installed[target6] != nil, "foreign link index not removed")
+    do { try fake.setAddresses(["vpn.example.com"]); throw helperError("helper received DNS") }
+    catch { try check(error.localizedDescription.contains("无效"), "no names accepted by helper") }
+
     let controller = RouteController()
     try controller.setAddresses(["2001:db8::1", "2001:0db8::1"])
     do { try controller.setAddresses(["::/0"]); throw helperError("range unexpectedly accepted") }
@@ -760,7 +843,7 @@ private func selfTest() throws {
     multiple.withUnsafeBytes { bytes in _ = send(pair[0], bytes.baseAddress, bytes.count, 0) }
     do { _ = try readRequest(pair[1]); throw helperError("extra request unexpectedly accepted") }
     catch { try check(error.localizedDescription.contains("一个请求"), "reject multiple requests per connection") }
-    print("Helper self-tests passed (dual-stack lifecycle, routing parser, ownership, input limits and socket framing; no routes changed).")
+    print("Helper self-tests passed (VPN renumbering, dual-stack lifecycle, routing parser, ownership, input limits and socket framing; no routes changed).")
 }
 
 @main
