@@ -20,60 +20,26 @@ func canonicalTarget(_ value: String) -> String? {
 
 struct DNSQuery: Hashable, Sendable {
     let host: String
-    let aliDNS: Bool
-
     init?(_ entry: WhitelistEntry) {
         guard let host = canonicalDomain(entry.address) else { return nil }
         self.host = host
-        self.aliDNS = entry.useAliDNS == true
     }
 
-    private struct Reply: Decodable {
-        struct Record: Decodable { let name: String; let type: Int; let data: String }
-        let Status: Int
-        let TC: Bool?
-        let Answer: [Record]?
+    struct Reply: Sendable {
+        var addresses: [String] = []
+        var issue: String?
     }
 
-    func parse(_ text: String) -> [String] {
-        var answers: [String] = []
-        if aliDNS {
-            guard let reply = try? JSONDecoder().decode(Reply.self, from: Data(text.utf8)),
-                  reply.Status == 0, reply.TC != true, let records = reply.Answer else { return [] }
-            var current = host
-            var visited = Set<String>()
-            for _ in 0..<12 {
-                guard visited.insert(current).inserted else { return [] }
-                let matching = records.filter { canonicalDomain($0.name) == current }
-                let aliases = matching.filter { $0.type == 5 }
-                if aliases.isEmpty {
-                    answers = matching.filter { $0.type == 1 }.map(\.data)
-                    break
-                }
-                guard aliases.count == 1, let next = canonicalDomain(aliases[0].data) else { return [] }
-                current = next
-            }
-        } else {
-            for line in text.split(whereSeparator: \.isNewline) {
-                let fields = line.split(whereSeparator: \.isWhitespace)
-                if fields.first == "ip_address:" { answers += fields.dropFirst().map(String.init) }
-            }
+    func resolve(inspect: () -> ShadowDNS.Inspection = ShadowDNS.current,
+                 ask: (ShadowDNS, String) -> [String] = { $0.query($1) }) -> Reply {
+        guard let endpoint = inspect().endpoint else { return Reply(issue: "等待小火箭") }
+        let answers = ask(endpoint, host)
+        guard inspect().endpoint == endpoint else { return Reply(issue: "隧道已变化") }
+        if answers.contains(where: { $0.hasPrefix("198.18.") || $0.hasPrefix("198.19.") }) {
+            return Reply(issue: "虚拟 IP，改填 IPv4")
         }
-        return Set(answers.filter(isPublicDDNSAddress)).sorted()
-    }
-
-    func resolve() -> [String] {
-        let result: ExecutedCommand
-        if aliDNS {
-            // No redirects or curl configuration. No credentials or DDNS updates.
-            result = BoundedCommandRunner.run("/usr/bin/curl",
-                ["-q", "--fail", "--silent", "--max-time", "6",
-                 "https://dns.alidns.com/resolve?name=\(host)&type=A"], timeout: 8, outputLimit: 65536)
-        } else {
-            result = BoundedCommandRunner.run("/usr/bin/dscacheutil",
-                ["-q", "host", "-a", "name", host], timeout: 8, outputLimit: 65536)
-        }
-        return result.code == 0 ? parse(result.output) : []
+        let usable = Set(answers.filter(isPublicDDNSAddress)).sorted()
+        return Reply(addresses: usable, issue: usable.isEmpty ? "无公网 IPv4" : nil)
     }
 }
 
@@ -94,8 +60,10 @@ struct DNSResult: Equatable {
     var lastSuccess: Date?
     var nextCheck = Date.distantPast
     var failed = false
+    var issue: String?
 
-    mutating func update(_ answers: [String], now: Date) {
+    mutating func update(_ answers: [String], now: Date, issue: String? = nil) {
+        self.issue = issue
         failed = answers.isEmpty
         if !failed {
             addresses = answers

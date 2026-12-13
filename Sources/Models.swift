@@ -9,7 +9,6 @@ struct WhitelistEntry: Codable, Identifiable, Equatable {
     var automaticSource: String?
     var firstSeen: Date?
     var lastSeen: Date?
-    var useAliDNS: Bool? = nil
 
     var isIPv4: Bool { !address.contains(":") }
     var isWeChatAutomatic: Bool { automaticSource == "wechat" }

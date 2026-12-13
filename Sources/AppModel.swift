@@ -25,8 +25,46 @@ final class AppModel: ObservableObject {
     @Published private(set) var publicStatus: PublicIPv6Status?
     var requestedPolicy: PublicIPv6Policy { pauseIPv6 ? .system : publicPolicy }
 
+    @Published private(set) var protectDNS = !UserDefaults.standard.bool(forKey: "disableShadowDNSCheck")
+    @Published private(set) var dnsInspection: ShadowDNS.Inspection?
+    private let dnsMonitor = ShadowDNSMonitor()
+
+    private var applicablePolicy: PublicIPv6Policy {
+        checkedPolicy(requestedPolicy, active: isEnabled ? publicStatus?.policy ?? .system : .system,
+                      protectDNS: protectDNS, inspection: dnsInspection)
+    }
+
+    private func inspectDNS(force: Bool = false) async {
+        guard protectDNS else { return }
+        let result = await dnsMonitor.check(force: force)
+        guard protectDNS, !shuttingDown else { return }
+        if result != dnsInspection {
+            dnsInspection = result
+            log("DNS 自动保护 · " + result.message)
+        }
+    }
+
+    func setDNSProtection(_ enabled: Bool) {
+        guard !isBusy, enabled != protectDNS else { return }
+        protectDNS = enabled
+        dnsInspection = nil
+        UserDefaults.standard.set(!enabled, forKey: "disableShadowDNSCheck")
+        log(enabled ? "已开启 DNS 自动保护" : "已关闭策略前检查，域名查询仍限小火箭")
+        if isEnabled { syncEntries() } else { refresh(forceDNS: true) }
+    }
+
+    var dnsWarning: Bool { protectDNS && dnsInspection?.ready == false }
+
+    var dnsNotice: String {
+        guard protectDNS else { return "已关闭策略前检查 · DDNS 仍只通过 Shadowrocket 查询" }
+        return dnsInspection?.message ?? (isEnabled || isBusy ? "正在检查 Shadowrocket DNS…" : "开启管理前自动检查小火箭，也可点击右侧按钮预检")
+    }
+
     var policyNotice: String {
         if let warning = publicStatus?.warning { return warning }
+        if isEnabled && applicablePolicy != requestedPolicy {
+            return "DNS 检查未通过，暂缓切换 · 当前仍为「" + applicablePolicy.title + "」· 恢复后自动重试"
+        }
         if pauseIPv6 { return "IPv6 已暂停，白名单及白名单外路由均不维护" }
         if publicPolicy == .system { return ipv6ProtectionText }
         guard isEnabled else { return "开启管理后应用，范围为 2000::/3。更具体的路由仍然优先。" }
@@ -41,7 +79,7 @@ final class AppModel: ObservableObject {
     }
 
     var policyAttention: Bool {
-        if publicStatus?.warning != nil { return true }
+        if publicStatus?.warning != nil || dnsWarning { return true }
         guard isEnabled, requestedPolicy != .system, let current = publicStatus else { return false }
         if current.exceptions > 0 { return true }
         if case .vpn = requestedPolicy {
@@ -104,7 +142,7 @@ final class AppModel: ObservableObject {
 
     func dnsSummary(_ entry: WhitelistEntry) -> String? {
         guard let query = DNSQuery(entry) else { return nil }
-        let provider = query.aliDNS ? "阿里 DNS" : "系统 DNS"
+        let provider = "Shadowrocket DNS"
         guard let value = dnsResults[query], !value.addresses.isEmpty else { return provider }
         return provider + " · " + value.addresses.joined(separator: ", ")
     }
@@ -131,9 +169,9 @@ final class AppModel: ObservableObject {
                 let previous = effectiveAddresses
                 var value = dnsResults[query] ?? DNSResult()
                 let wasFailing = value.failed
-                value.update(answers, now: Date())
+                value.update(answers.addresses, now: Date(), issue: answers.issue)
                 dnsResults[query] = value
-                if value.failed && !wasFailing { log("DDNS 未解析到公网 IPv4，稍后重试 " + query.host) }
+                if value.failed && !wasFailing { log("DDNS " + (answers.issue ?? "查询失败") + " · " + query.host) }
                 if previous != effectiveAddresses {
                     log("DDNS 更新 " + query.host + " → " + (value.addresses.isEmpty ? "缓存已过期" : value.addresses.joined(separator: ", ")))
                     syncEntries()
@@ -211,7 +249,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func addEntry(address: String, name: String, useAliDNS: Bool = false) -> String? {
+    func addEntry(address: String, name: String) -> String? {
         guard let canonical = canonicalTarget(address) else {
             return "请输入单个 IPv4、IPv6 或 DDNS 域名，不含端口。"
         }
@@ -219,7 +257,7 @@ final class AppModel: ObservableObject {
         guard !entries.contains(where: { $0.address == canonical }) else { return "这个地址已经在白名单中。" }
         let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let prior = entries
-        entries.append(WhitelistEntry(address: canonical, name: label.isEmpty ? "手动添加" : label, sources: ["手动添加"], useAliDNS: useAliDNS ? true : nil))
+        entries.append(WhitelistEntry(address: canonical, name: label.isEmpty ? "手动添加" : label, sources: ["手动添加"]))
         entries = normalized(entries)
         guard saveEntries() else { entries = prior; return lastError }
         log("添加 \(label.isEmpty ? canonical : label)")
@@ -320,9 +358,13 @@ final class AppModel: ObservableObject {
         Task {
             repeat {
                 syncAgain = false
+                if isEnabled && requestedPolicy != .system && requestedPolicy != publicStatus?.policy {
+                    await inspectDNS(force: true)
+                }
+                guard !shuttingDown else { break }
                 let addresses = effectiveAddresses
                 do {
-                    let response = try await service.request(HelperRequest(command: "update", addresses: addresses, ipv4Mode: ipv4Mode, interface: interfaceMode, publicIPv6: requestedPolicy))
+                    let response = try await service.request(HelperRequest(command: "update", addresses: addresses, ipv4Mode: ipv4Mode, interface: interfaceMode, publicIPv6: applicablePolicy))
                     accept(response)
                     if response.ok && addresses == effectiveAddresses { needsRouteSync = false }
                 } catch { report(error.localizedDescription) }
@@ -340,7 +382,9 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 try await ensureHelper()
-                let response = try await service.request(HelperRequest(command: "enable", addresses: effectiveAddresses, ipv4Mode: ipv4Mode, interface: interfaceMode, publicIPv6: requestedPolicy))
+                await inspectDNS(force: true)
+                guard !shuttingDown else { return }
+                let response = try await service.request(HelperRequest(command: "enable", addresses: effectiveAddresses, ipv4Mode: ipv4Mode, interface: interfaceMode, publicIPv6: applicablePolicy))
                 accept(response)
                 refreshDNS(force: true)
                 if response.ok { log("已启用白名单；每 3 秒自动检查出口网卡与网关") }
@@ -357,7 +401,7 @@ final class AppModel: ObservableObject {
             do {
                 let response = try await service.request(HelperRequest(command: "disable"))
                 accept(response)
-                if !isEnabled { dnsResults.removeAll() }
+                if !isEnabled { dnsResults.removeAll(); dnsInspection = nil }
                 if response.ok { log("已停用并清理本应用管理的路由") }
             } catch { report(error.localizedDescription) }
             isBusy = false
@@ -470,6 +514,8 @@ final class AppModel: ObservableObject {
         guard !refreshing, !isBusy, !shuttingDown else { return }
         refreshing = true
         Task {
+            if isEnabled || forceDNS { await inspectDNS(force: forceDNS) }
+            guard !isBusy, !shuttingDown else { refreshing = false; return }
             if let response = try? await service.request(HelperRequest(command: "status")),
                response.status?.protocolVersion == helperProtocolVersion {
                 accept(response)
@@ -546,7 +592,7 @@ final class AppModel: ObservableObject {
         let firstConnection = lastStatus == nil
         lastStatus = status
         isEnabled = status.enabled
-        if status.enabled && (firstConnection || status.publicIPv6?.policy != requestedPolicy) && !syncingEntries && !isBusy {
+        if status.enabled && (firstConnection || status.publicIPv6?.policy != applicablePolicy) && !syncingEntries && !isBusy {
             syncEntries()
         }
         gatewayText = status.wifiGateway ?? "未发现 IPv6 网关"
@@ -561,7 +607,7 @@ final class AppModel: ObservableObject {
                 let answer = dnsResults[query]
                 let hosts = answer?.addresses ?? []
                 let state: String
-                if hosts.isEmpty { state = answer?.failed == true ? "无公网 IPv4" : "正在解析" }
+                if hosts.isEmpty { state = answer?.issue ?? "正在解析" }
                 else if !Set(hosts).isSubset(of: requested) { state = "超出地址上限" }
                 else if status.conflicts.contains(where: { msg in hosts.contains { msg.hasSuffix("：" + $0) } }) { state = "路由冲突" }
                 else if !Set(hosts).isSubset(of: active.union(onLink)) {

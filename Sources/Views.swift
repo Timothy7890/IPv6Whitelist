@@ -50,19 +50,18 @@ struct MainView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .tint(UITheme.accent)
         .sheet(isPresented: $showEditor) {
-            EntryEditorView(entry: editingEntry) { address, name, ali in
+            EntryEditorView(entry: editingEntry) { address, name in
                 if var entry = editingEntry {
                     if model.entries.contains(where: { $0.id != entry.id && sameHost($0.address, address) }) {
                         return "这个地址已经在白名单中了。"
                     }
                     entry.address = address
                     entry.name = name
-                    entry.useAliDNS = ali ? true : nil
                     model.updateEntry(entry)
                     if family != 0 { family = entry.isIPv4 ? 4 : 6 }
                     return nil
                 }
-                let result = model.addEntry(address: address, name: name, useAliDNS: ali)
+                let result = model.addEntry(address: address, name: name)
                 if result == nil {
                     search = ""
                     if family != 0 { family = address.contains(":") ? 6 : 4 }
@@ -319,6 +318,23 @@ struct MainView: View {
             Text(model.policyNotice)
                 .font(.system(size: 11)).foregroundStyle(model.policyAttention ? Color.orange : Color.secondary)
                 .lineLimit(2).help(model.policyNotice).textSelection(.enabled)
+            HStack(spacing: 10) {
+                Toggle("DNS 自动保护", isOn: Binding(get: { model.protectDNS }, set: model.setDNSProtection))
+                    .toggleStyle(.checkbox).disabled(model.isBusy)
+                    .help("新策略生效前检查小火箭。关闭检查不会恢复系统或阿里 DNS 查询。")
+                Text(model.dnsNotice)
+                    .foregroundStyle(model.dnsWarning ? Color.orange : Color.secondary)
+                    .lineLimit(2).help(model.dnsInspection?.detail ?? model.dnsNotice)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+                if model.dnsWarning && model.requestedPolicy != .system {
+                    Button("跟随系统") { model.setPublicPolicy(.system) }
+                        .help("撤销公网 IPv6 策略，保留白名单。系统可能改用其他出口。")
+                        .disabled(model.isBusy)
+                }
+                Button("重新检查") { model.refresh(forceDNS: true) }.disabled(model.isBusy || !model.protectDNS)
+            }
+            .font(.system(size: 11)).controlSize(.small)
         }
         .padding(.horizontal, 13).padding(.vertical, 10)
         .background(UITheme.muted, in: RoundedRectangle(cornerRadius: 10))
@@ -564,7 +580,7 @@ struct MainView: View {
     private func routeColor(_ status: String, enabled: Bool) -> Color {
         if !enabled { return .secondary }
         if status.contains("失败") || status.contains("错误") { return .red }
-        if ["使用缓存", "无公网 IPv4", "超出地址上限"].contains(status) || status.contains("冲突") || status.contains("等待") || status.contains("无网关") { return .orange }
+        if status.contains("虚拟 IP") || ["隧道已变化", "使用缓存", "无公网 IPv4", "超出地址上限"].contains(status) || status.contains("冲突") || status.contains("等待") || status.contains("无网关") { return .orange }
         if model.isEnabled && (status == "已生效" || status.contains("Wi-Fi") || status.contains("直连")) { return UITheme.accent }
         return .secondary
     }
@@ -607,7 +623,8 @@ struct MainView: View {
             helpItem("bubble.left.and.bubble.right", "微信 IPv6 自动维护", "每 3 秒读取微信及辅助进程的连接目标；微信未运行时每 15 秒检查。最多缓存 128 个动态地址，总白名单上限 256。关闭自动维护会撤销动态路由但保留缓存；手动条目保留。动态地址 7 天未出现且无连接时清理，停用条目不会自动恢复。")
             helpItem("network", "自动发现的范围", "可能包括微信内打开的网站。规则按目标 IP 对整台 Mac 生效。无法识别本地代理背后的目标，也不保证捕获极短连接或所有 UDP 目标。不会强制 IPv6；首次连接可能需要重试。只读取进程路径、连接地址和状态，不读取聊天内容。")
             helpItem("shield.lefthalf.filled", "白名单外 IPv6", "跟随系统不增加公网路由。指定 VPN 会将 2000::/3 导向所选隧道，默认勾选断线时拒绝。禁止直连会拒绝此范围的普通流量。白名单 /128 和其他更具体路由仍可优先。请先为代理节点保留必要的白名单。暂停 IPv6、停止管理或退出后撤销这些策略，系统重新选路。此功能不提供防火墙级隔离。")
-            helpItem("link", "VPN 与 DDNS", "手动输入 DDNS 域名后，管理期间每分钟查询公网 IPv4。勾选阿里 DNS 会将该域名发送到阿里公共 DNS。VPN 按名称跟踪，仅在同名隧道唯一且支持该协议时维护路由。隧道不可用时移除本应用的对应路由，其他流量由系统选路。")
+            helpItem("shield", "DNS 自动保护", "新策略启用前检查系统默认解析器，并经小火箭虚拟 DNS 查询 example.com。发现其他解析器会暂缓切换，原策略继续生效。请移除其他 VPN 的 DNS 配置后重连，再点击重新检查。此项不修改系统 DNS，不保证小火箭的上游或其他应用的解析路径。")
+            helpItem("link", "VPN 与 DDNS", "手动输入 DDNS 域名后，管理期间每分钟查询公网 IPv4。只使用小火箭虚拟 DNS，不回退。若返回虚拟 IP，请手动添加公网 IPv4。VPN 按名称跟踪，仅在同名隧道唯一且支持该协议时维护路由。隧道不可用时移除本应用的对应路由，其他流量由系统选路。")
             helpItem("wifi", "插网线或切换 Wi-Fi 无需修改地址", "出口网卡可选“自动（优先有线）”或固定某块网卡（如 en0、en9）。IPv4 和 IPv6 可分别选择或暂停。管理时自动读取所选网卡的网关。同网段的目标走局域网，无需主机路由。")
             helpItem("lock.shield", "白名单地址会看到你的真实出口", "通过物理网卡直连时，目标服务器可以看到该网络的出口 IP。移除默认直连路由不会自动启用代理；Shadowrocket 未配置好时，白名单外 IPv6 可能不可用。")
             helpItem("doc.on.doc", "系统 HTTP 代理需要额外规则", "使用系统 HTTP/HTTPS 代理的应用会先将请求交给 Shadowrocket，单靠主机路由不能强制这些请求直连。点击“复制 Shadowrocket 直连规则”，将 DIRECT 规则加入其配置，并放在其他可能先匹配的规则之前。")
@@ -635,11 +652,10 @@ struct MainView: View {
 
 private struct EntryEditorView: View {
     let entry: WhitelistEntry?
-    let save: (String, String, Bool) -> String?
+    let save: (String, String) -> String?
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var address = ""
-    @State private var useAliDNS = false
     @State private var error: String?
     @FocusState private var addressFocused: Bool
 
@@ -667,10 +683,7 @@ private struct EntryEditorView: View {
                 Text("单个 IP 可带 /32 或 /128。域名只解析公网 IPv4，请省略端口。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
                 if canonicalDomain(address) != nil {
-                    Toggle("通过阿里公共 DNS 查询此域名（HTTPS）", isOn: $useAliDNS)
-                        .toggleStyle(.checkbox).font(.system(size: 12))
-                    Text(useAliDNS ? "管理期间会向阿里公共 DNS 发送此域名，不需要账号或密钥。" :
-                         "默认使用系统 DNS。如代理返回虚拟地址，可勾选上方选项。")
+                    Text("仅通过 Shadowrocket 虚拟 DNS 查询。遇到虚拟 IP 时，请改填真实公网 IPv4。")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
@@ -697,7 +710,6 @@ private struct EntryEditorView: View {
         .onAppear {
             name = entry?.name ?? ""
             address = entry?.address ?? ""
-            useAliDNS = entry?.useAliDNS == true
             addressFocused = true
         }
     }
@@ -708,7 +720,7 @@ private struct EntryEditorView: View {
             error = "请输入单个 IPv4、IPv6 或完整域名，不含端口或网址前缀。"
             return
         }
-        error = save(normalized, name.trimmingCharacters(in: .whitespacesAndNewlines), useAliDNS && canonicalDomain(normalized) != nil)
+        error = save(normalized, name.trimmingCharacters(in: .whitespacesAndNewlines))
         if error == nil { dismiss() }
     }
 }
@@ -727,6 +739,7 @@ struct StatusMenuView: View {
         Label(model.isEnabled ? "IP 白名单管理已开启" : "IP 白名单管理未开启", systemImage: model.isEnabled ? "checkmark.circle" : "pause.circle")
         Text("\(model.entries.filter(\.enabled).count) 个地址已勾选")
         Text("白名单外 IPv6 · " + (model.pauseIPv6 ? "已暂停" : model.publicPolicy.title))
+        if model.dnsWarning { Text(model.dnsNotice) }
         if model.policyAttention { Label("请核对白名单外 IPv6 出口", systemImage: "exclamationmark.triangle") }
         if model.broadDefaultGateway != nil { Label("存在默认 IPv6 直连路由", systemImage: "exclamationmark.triangle") }
         Divider()

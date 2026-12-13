@@ -7,7 +7,7 @@ mkdir -p build
 common=(-swift-version 5 Sources/Models.swift Sources/IPv6.swift Sources/Interfaces.swift)
 swiftc "${common[@]}" -parse-as-library Sources/CommandRunner.swift Sources/PublicIPv6Routes.swift Sources/HelperMain.swift -o build/helper-tests
 build/helper-tests --self-test
-swiftc "${common[@]}" Sources/CommandRunner.swift Sources/DDNS.swift DDNSTests/main.swift -o build/ddns-tests
+swiftc "${common[@]}" Sources/CommandRunner.swift Sources/ShadowDNS.swift Sources/DDNS.swift DDNSTests/main.swift -o build/ddns-tests
 build/ddns-tests
 swiftc "${common[@]}" Sources/SSHImporter.swift ImporterTests/main.swift -o build/import-tests
 build/import-tests
@@ -15,5 +15,5 @@ swiftc "${common[@]}" Sources/SSHImporter.swift Sources/NetbridgeSync.swift SSHS
 build/ssh-sync-tests
 swiftc "${common[@]}" Sources/SocketClient.swift Sources/CommandRunner.swift Sources/WeChatDiscovery.swift Tests/main.swift -o build/discovery-tests
 build/discovery-tests
-swiftc "${common[@]}" -parse-as-library Sources/{SSHImporter,NetbridgeSync,SocketClient,CommandRunner,WeChatDiscovery,DDNS,AppModel,SSHSyncModel}.swift SSHSyncTests/RefreshTests.swift -framework AppKit -framework Security -o build/refresh-tests
+swiftc "${common[@]}" -parse-as-library Sources/{SSHImporter,NetbridgeSync,SocketClient,CommandRunner,WeChatDiscovery,ShadowDNS,DDNS,AppModel,SSHSyncModel}.swift SSHSyncTests/RefreshTests.swift -framework AppKit -framework Security -o build/refresh-tests
 build/refresh-tests
