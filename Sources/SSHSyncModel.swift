@@ -45,7 +45,7 @@ struct KeychainTokenStore: SSHSyncTokenStore {
 }
 
 struct SSHSyncSettings: Codable, Equatable {
-    var controllerURL = "https://nbg.xingxingdiandian.xyz"
+    var controllerURL = ""
     var socksProxy: String?
     var mappings: [SSHMapping] = []
 }

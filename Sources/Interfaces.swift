@@ -18,6 +18,10 @@ struct NetInterface: Codable, Equatable, Identifiable {
     var active: Bool          // link up (status: active)
     var prefixes: [IPv6Prefix] = []
     var gateway: String? = nil // IPv6 default router on this interface (helper only)
+    // Optional for compatibility with protocol 2 status messages.
+    var ipv4Prefixes: [IPv4Prefix]? = nil
+    var ipv4Gateway: String? = nil
+    var hasIPv4: Bool { active && ipv4Prefixes?.isEmpty == false }
     var id: String { name }
     var hasIPv6: Bool { active && !prefixes.isEmpty }
 }
@@ -128,7 +132,7 @@ func discoverInterfaces(ifconfig: String, hardwarePorts: String) -> [NetInterfac
         guard let label = ports[name] else { continue }
         let wifi = label.localizedCaseInsensitiveContains("Wi-Fi") || label.localizedCaseInsensitiveContains("AirPort")
         out.append(NetInterface(name: name, label: label, isWiFi: wifi, active: interfaceIsActive(block),
-                                prefixes: usableIPv6Prefixes(block)))
+                                prefixes: usableIPv6Prefixes(block), ipv4Prefixes: usableIPv4Prefixes(block)))
     }
     func number(_ n: String) -> Int { Int(n.dropFirst(2)) ?? 9999 }
     return out.sorted { a, b in a.isWiFi != b.isWiFi ? !a.isWiFi : number(a.name) < number(b.name) }
@@ -141,5 +145,53 @@ func pickInterface(mode: String, candidates: [NetInterface]) -> NetInterface? {
     if mode == automaticInterfaceMode {
         return usable.first { !$0.isWiFi } ?? usable.first { $0.isWiFi }
     }
+    return usable.first { $0.name == mode }
+}
+
+struct IPv4Prefix: Codable, Equatable {
+    let address: String
+    let mask: UInt32
+
+    func contains(_ host: String) -> Bool {
+        var a = in_addr(), b = in_addr()
+        guard inet_pton(AF_INET, address, &a) == 1, inet_pton(AF_INET, host, &b) == 1 else { return false }
+        return (UInt32(bigEndian: a.s_addr ^ b.s_addr) & mask) == 0
+    }
+}
+
+func usableIPv4Prefixes(_ block: String) -> [IPv4Prefix] {
+    block.split(whereSeparator: \.isNewline).compactMap { line in
+        let fields = line.split(whereSeparator: \.isWhitespace)
+        guard fields.count >= 4, fields[0] == "inet", fields[2] == "netmask",
+              let host = canonicalIPv4(String(fields[1])), fields[3].hasPrefix("0x"),
+              let mask = UInt32(fields[3].dropFirst(2), radix: 16), mask != 0,
+              mask.leadingZeroBitCount == 0, mask.nonzeroBitCount + mask.trailingZeroBitCount == 32
+        else { return nil }
+        return IPv4Prefix(address: host, mask: mask)
+    }
+}
+
+/// A physical IPv4 default may be unscoped before a VPN connects and scoped after.
+/// Require the same on-link router in both the scoped lookup and routing table.
+func physicalIPv4Gateway(_ nic: NetInterface, routes: [RouteRecord], lookup: String) -> String? {
+    guard nic.hasIPv4, isPhysicalInterfaceName(nic.name) else { return nil }
+    func field(_ key: String) -> String? {
+        lookup.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            return parts.count == 2 && parts[0] == key ? String(parts[1]) : nil
+        }.first
+    }
+    guard field("interface:") == nic.name, let gw = field("gateway:"), canonicalIPv4(gw) == gw,
+          nic.ipv4Prefixes?.contains(where: { $0.contains(gw) && $0.address != gw }) == true,
+          routes.contains(where: {
+              $0.destination == "default" && $0.interface == nic.name && $0.gateway == gw &&
+              $0.flags.contains("G") && !$0.flags.contains("R") && !$0.flags.contains("B")
+          }) else { return nil }
+    return gw
+}
+
+func pickIPv4Interface(mode: String, candidates: [NetInterface]) -> NetInterface? {
+    let usable = candidates.filter { $0.hasIPv4 && $0.ipv4Gateway != nil }
+    if mode == automaticInterfaceMode { return usable.first { !$0.isWiFi } ?? usable.first }
     return usable.first { $0.name == mode }
 }

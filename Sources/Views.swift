@@ -25,10 +25,13 @@ struct MainView: View {
     @State private var showHelp = false
     @State private var pendingDelete: WhitelistEntry?
 
+    @State private var family = 0
+
     private var filteredEntries: [WhitelistEntry] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return model.entries.filter {
-            query.isEmpty || ([$0.name, $0.address] + $0.sources).contains {
+        return model.entries.filter { entry in
+            guard family == 0 || family == (entry.isIPv4 ? 4 : 6) else { return false }
+            return query.isEmpty || ([entry.name, entry.address] + entry.sources).contains {
                 $0.localizedCaseInsensitiveContains(query)
             }
         }
@@ -49,15 +52,20 @@ struct MainView: View {
         .sheet(isPresented: $showEditor) {
             EntryEditorView(entry: editingEntry) { address, name in
                 if var entry = editingEntry {
-                    if model.entries.contains(where: { $0.id != entry.id && sameIPv6($0.address, address) }) {
-                        return "这个 IPv6 地址已经在白名单中了。"
+                    if model.entries.contains(where: { $0.id != entry.id && sameHost($0.address, address) }) {
+                        return "这个 IP 地址已经在白名单中了。"
                     }
                     entry.address = address
                     entry.name = name
                     model.updateEntry(entry)
                     return nil
                 }
-                return model.addEntry(address: address, name: name)
+                let result = model.addEntry(address: address, name: name)
+                if result == nil {
+                    search = ""
+                    if family != 0 { family = address.contains(":") ? 6 : 4 }
+                }
+                return result
             }
         }
         .sheet(isPresented: $showLogs) { logsSheet }
@@ -72,7 +80,7 @@ struct MainView: View {
                 pendingDelete = nil
             }
         } message: {
-            Text("移除后停止维护这条路由，并忽略对该地址的自动发现。可通过“恢复忽略地址”重新允许自动发现。")
+            Text("移除后将停止维护这条路由。对 IPv6 地址也会暂停自动发现，可在“恢复忽略地址”中重新允许发现。")
         }
     }
 
@@ -86,7 +94,7 @@ struct MainView: View {
                     .background(UITheme.accent.gradient, in: RoundedRectangle(cornerRadius: 13))
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Wi-Fi 出口管理").font(.system(size: 15, weight: .semibold))
-                    Text("IPv6 · 本地路由工具")
+                    Text("IPv4 + IPv6 · 本地路由")
                         .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
                 }
             }
@@ -95,7 +103,7 @@ struct MainView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("工作空间").font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary)
                     .padding(.horizontal, 10)
-                workspaceButton(.whitelist, title: "IPv6 白名单", systemImage: "checklist", count: model.entries.count)
+                workspaceButton(.whitelist, title: "IP 白名单", systemImage: "checklist", count: model.entries.count)
                 workspaceButton(.sshConfig, title: "SSH Config 更新", systemImage: "terminal", count: sshSync.settings.mappings.count)
                 Button { showLogs = true } label: {
                     Label("运行记录", systemImage: "clock.arrow.circlepath")
@@ -113,9 +121,10 @@ struct MainView: View {
                     .lineSpacing(5).fixedSize(horizontal: false, vertical: true)
                 Rectangle().fill(UITheme.line).frame(height: 1)
                 HStack {
-                    Text("出口网卡").foregroundStyle(.secondary)
+                    Text("IPv4 / IPv6").foregroundStyle(.secondary)
                     Spacer()
-                    Text(model.activeInterface ?? (model.interfaceMode == automaticInterfaceMode ? "自动" : model.interfaceMode))
+                    Text((model.pauseIPv4 ? "停" : model.activeIPv4Interface ?? "–") + " / " +
+                         (model.pauseIPv6 ? "停" : model.activeInterface ?? "–"))
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                 }.font(.system(size: 11))
             }
@@ -170,7 +179,7 @@ struct MainView: View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("IPv6 白名单").font(.system(size: 27, weight: .bold))
+                    Text("IP 白名单").font(.system(size: 27, weight: .bold))
                     Text("为指定服务器保留直连路径（有线或 Wi-Fi）")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
@@ -219,22 +228,11 @@ struct MainView: View {
                 .background(UITheme.panel, in: RoundedRectangle(cornerRadius: 13))
                 .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(UITheme.line))
 
-                VStack(alignment: .leading, spacing: 13) {
-                    HStack {
-                        Label("出口网卡与网关", systemImage: model.activeInterface.flatMap { name in
-                            model.interfaces.first { $0.name == name } }?.isWiFi == false ? "cable.connector" : "wifi")
-                            .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                        Spacer()
-                        interfacePicker
-                    }
-                    Text(model.gatewayText.isEmpty ? "等待 IPv6 网络" : model.gatewayText)
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
-                        .lineLimit(1).minimumScaleFactor(0.7).textSelection(.enabled)
-                    Text(model.activeInterface.map { "正在使用 \(model.interfaceTitle($0))" +
-                            (model.onLinkCount > 0 ? " · \(model.onLinkCount) 个同网段地址无需路由" : "") }
-                         ?? "随网络变化自动更新")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
-                        .lineLimit(1).minimumScaleFactor(0.8)
+                VStack(alignment: .leading, spacing: 9) {
+                    Label("出口网卡与网关", systemImage: "network")
+                        .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    egressRow(ipv4: true)
+                    egressRow(ipv4: false)
                 }
                 .padding(17).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .background(UITheme.panel, in: RoundedRectangle(cornerRadius: 13))
@@ -310,7 +308,7 @@ struct MainView: View {
             if let error = model.weChatError {
                 Text(error).font(.system(size: 10)).foregroundStyle(.red).textSelection(.enabled)
             }
-            Text("发现微信进程访问的公网 IPv6 后自动直连，7 天未出现且无连接时清理。首次连接可能需重试；IPv4 不受限制。")
+            Text("发现微信进程访问的公网 IPv6 后自动直连，7 天未出现且无连接时清理。首次连接可能需重试；不自动添加 IPv4。")
                 .font(.system(size: 10)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -318,31 +316,40 @@ struct MainView: View {
         .background(UITheme.accent.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    // Auto (wired first) or one physical interface; ones without IPv6 are shown but disabled.
-    private var interfacePicker: some View {
-        Menu {
-            Button {
-                model.setInterfaceMode(automaticInterfaceMode)
-            } label: {
-                pickerRow("自动（优先有线）", selected: model.interfaceMode == automaticInterfaceMode)
-            }
-            if !model.interfaces.isEmpty { Divider() }
-            ForEach(model.interfaces) { item in
-                Button {
-                    model.setInterfaceMode(item.name)
-                } label: {
-                    pickerRow("\(item.name) · \(item.label)" + (item.hasIPv6 ? "" : (item.active ? "（无 IPv6）" : "（未连接）")),
-                              selected: model.interfaceMode == item.name)
+    private func egressRow(ipv4: Bool) -> some View {
+        let label = ipv4 ? "IPv4" : "IPv6"
+        let paused = ipv4 ? model.pauseIPv4 : model.pauseIPv6
+        let mode = ipv4 ? model.ipv4Mode : model.interfaceMode
+        let nic = ipv4 ? model.activeIPv4Interface : model.activeInterface
+        let gateway = ipv4 ? model.gateway4Text : model.gatewayText
+        return HStack(spacing: 8) {
+            Text(label).font(.system(size: 11, weight: .semibold))
+            Text(paused ? "保留勾选，不维护路由" : (nic.map { $0 + " · " } ?? "") + gateway)
+                .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                .lineLimit(1).minimumScaleFactor(0.75).textSelection(.enabled)
+            Spacer(minLength: 0)
+            Menu {
+                Button { model.setInterfaceMode(automaticInterfaceMode, ipv4: ipv4) } label: {
+                    pickerRow("自动（优先有线）", selected: !paused && mode == automaticInterfaceMode)
                 }
-                .disabled(!item.hasIPv6 && model.interfaceMode != item.name)
+                ForEach(model.interfaces) { item in
+                    let available = ipv4 ? item.hasIPv4 : item.hasIPv6
+                    Button { model.setInterfaceMode(item.name, ipv4: ipv4) } label: {
+                        pickerRow("\(item.name) · \(item.label)" + (available ? "" : "（不可用）"),
+                                  selected: !paused && mode == item.name)
+                    }.disabled(!available && mode != item.name)
+                }
+                Divider()
+                Button { model.setInterfaceMode("paused", ipv4: ipv4) } label: {
+                    pickerRow("暂停 " + label, selected: paused)
+                }
+            } label: {
+                Text(paused ? "已暂停" : mode == automaticInterfaceMode ? "自动" : mode)
+                    .font(.system(size: 11, weight: .medium))
             }
-        } label: {
-            Text(model.interfaceMode == automaticInterfaceMode ? "自动" : model.interfaceMode)
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .menuStyle(.borderlessButton).fixedSize().disabled(model.isBusy)
+            .accessibilityLabel(label + " 出口网卡").help("选择或暂停 " + label + " 的直连出口")
         }
-        .menuStyle(.borderlessButton).fixedSize()
-        .disabled(model.isBusy)
-        .help("选择白名单路由的出口网卡")
     }
 
     @ViewBuilder private func pickerRow(_ title: String, selected: Bool) -> some View {
@@ -375,9 +382,14 @@ struct MainView: View {
                 Text("\(model.entries.filter(\.enabled).count) / \(model.entries.count) 已选")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
                 Spacer()
+                Picker("地址类型", selection: $family) {
+                    Text("全部").tag(0)
+                    Text("IPv4").tag(4)
+                    Text("IPv6").tag(6)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 165)
                 HStack(spacing: 7) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.tertiary)
-                    TextField("搜索名称或 IPv6 地址", text: $search)
+                    TextField("搜索名称或 IP 地址", text: $search)
                         .textFieldStyle(.plain)
                     if !search.isEmpty {
                         Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
@@ -394,7 +406,7 @@ struct MainView: View {
                 VStack(spacing: 11) {
                     Image(systemName: search.isEmpty ? "network" : "magnifyingglass")
                         .font(.system(size: 30, weight: .light)).foregroundStyle(.tertiary)
-                    Text(search.isEmpty ? "添加你的第一个 IPv6 地址" : "没有找到匹配地址")
+                    Text(search.isEmpty ? "当前列表还没有地址" : "没有找到匹配地址")
                         .font(.system(size: 13, weight: .medium))
                     Text(search.isEmpty ? "从 SSH 配置导入，或手动添加需要直连的服务器。" : "试试其他名称、地址或来源关键词。")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -416,7 +428,7 @@ struct MainView: View {
             }
             Rectangle().fill(UITheme.line).frame(height: 1)
             HStack {
-                Text("每个地址仅添加一条 /128 主机路由")
+                Text("IPv4 使用 /32，IPv6 使用 /128，仅对单个地址生效")
                 Spacer()
                 Text("双击条目编辑")
             }
@@ -469,7 +481,7 @@ struct MainView: View {
             .frame(maxWidth: 140, alignment: .trailing)
             Menu {
                 Button("编辑地址", systemImage: "pencil") { edit(entry) }
-                Button("复制 IPv6", systemImage: "doc.on.doc") {
+                Button("复制 IP 地址", systemImage: "doc.on.doc") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(entry.address, forType: .string)
                 }
@@ -497,7 +509,7 @@ struct MainView: View {
         if !enabled { return .secondary }
         if status.contains("失败") || status.contains("错误") { return .red }
         if status.contains("冲突") || status.contains("等待") || status.contains("无网关") { return .orange }
-        if model.isEnabled && (status.contains("已") || status.contains("Wi-Fi") || status.contains("直连")) { return UITheme.accent }
+        if model.isEnabled && (status == "已生效" || status.contains("Wi-Fi") || status.contains("直连")) { return UITheme.accent }
         return .secondary
     }
 
@@ -538,8 +550,8 @@ struct MainView: View {
                 VStack(alignment: .leading, spacing: 22) {
             helpItem("bubble.left.and.bubble.right", "微信 IPv6 自动维护", "每 3 秒读取微信及辅助进程的连接目标；微信未运行时每 15 秒检查。最多缓存 128 个动态地址，总白名单上限 256。关闭自动维护会撤销动态路由但保留缓存；手动条目保留。动态地址 7 天未出现且无连接时清理，停用条目不会自动恢复。")
             helpItem("network", "自动发现的范围", "可能包括微信内打开的网站。规则按目标 IP 对整台 Mac 生效。无法识别本地代理背后的目标，也不保证捕获极短连接或所有 UDP 目标。不会强制 IPv6；首次连接可能需要重试。只读取进程路径、连接地址和状态，不读取聊天内容。")
-            helpItem("wifi", "插网线或切换 Wi-Fi 无需修改地址", "出口网卡可选“自动（优先有线）”或固定某块网卡（如 en0、en9）。管理运行时会读取所选网卡的 IPv6 网关并更新本应用管理的主机路由；与该网卡同一网段的地址不加路由，直接走局域网。所选网卡没有 IPv6 时暂停添加路由。")
-            helpItem("lock.shield", "白名单地址会看到你的真实出口", "白名单通过 Wi-Fi 直接连接，目标服务器可以看到该网络的公网 IPv6。移除默认直连路由不会自动启用代理；Shadowrocket 未配置好时，白名单外 IPv6 可能不可用。")
+            helpItem("wifi", "插网线或切换 Wi-Fi 无需修改地址", "出口网卡可选“自动（优先有线）”或固定某块网卡（如 en0、en9）。IPv4 和 IPv6 可分别选择或暂停。管理时自动读取所选网卡的网关。同网段的目标走局域网，无需主机路由。")
+            helpItem("lock.shield", "白名单地址会看到你的真实出口", "通过物理网卡直连时，目标服务器可以看到该网络的出口 IP。移除默认直连路由不会自动启用代理；Shadowrocket 未配置好时，白名单外 IPv6 可能不可用。")
             helpItem("doc.on.doc", "系统 HTTP 代理需要额外规则", "使用系统 HTTP/HTTPS 代理的应用会先将请求交给 Shadowrocket，单靠主机路由不能强制这些请求直连。点击“复制 Shadowrocket 直连规则”，将 DIRECT 规则加入其配置，并放在其他可能先匹配的规则之前。")
             helpItem("arrow.down.doc", "SSH 导入可以重复执行", "导入 SSH 配置中的 IPv6 字面地址。重复地址会合并；域名不自动解析。导入仅更新本应用的白名单，不修改 SSH 配置。")
             helpItem("terminal", "SSH Config 更新（默认关闭）", "只有设置令牌并启用后才会工作：只在你点击时读取 netbridge Controller，令牌保存在钥匙串。启用时备份 ~/.ssh/config 并在顶部加一行 Include，之后只改 ~/.ssh/config.d/netbridge-dynamic。不读取密钥，也不发起 SSH 连接。")
@@ -580,7 +592,7 @@ private struct EntryEditorView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(entry == nil ? "添加直连地址" : "编辑直连地址")
                         .font(.system(size: 21, weight: .bold))
-                    Text("仅这个 IPv6 地址通过 Wi-Fi 连接。")
+                    Text("通过所选物理网卡直连这个 IP 地址。")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
             }
@@ -589,11 +601,11 @@ private struct EntryEditorView: View {
                 TextField("例如：工作服务器", text: $name).textFieldStyle(.roundedBorder).controlSize(.large)
             }
             VStack(alignment: .leading, spacing: 8) {
-                Text("IPv6 地址").font(.system(size: 12, weight: .medium))
-                TextField("2001:db8::1", text: $address)
+                Text("IPv4 或 IPv6 地址").font(.system(size: 12, weight: .medium))
+                TextField("203.0.113.8 或 2001:db8::1", text: $address)
                     .font(.system(size: 13, design: .monospaced))
                     .textFieldStyle(.roundedBorder).controlSize(.large).focused($addressFocused)
-                Text("输入单个 IPv6 地址，可带方括号或 /128，不包含端口。")
+                Text("可带 /32 或 /128。添加 WireGuard 对端时只填写 IP，不含端口。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             if let error {
@@ -602,7 +614,7 @@ private struct EntryEditorView: View {
             }
             HStack(alignment: .top, spacing: 7) {
                 Image(systemName: "info.circle")
-                Text("直连目标可以看到你当前网络的公网 IPv6。开启管理后，已启用的地址才会生效。")
+                Text("直连目标可看到当前网络的出口 IP。主机路由对所有应用和端口生效。")
                     .fixedSize(horizontal: false, vertical: true)
             }
             .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -625,8 +637,8 @@ private struct EntryEditorView: View {
 
     private func commit() {
         let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let normalized = canonicalIPv6(value) else {
-            error = "请输入可路由的单个 IPv6 地址；不接受本地链路、回环或多播地址。"
+        guard let normalized = canonicalHost(value) else {
+            error = "请输入单个 IPv4 或 IPv6 地址，不接受端口、网段、链路本地、回环或多播地址。"
             return
         }
         error = save(normalized, name.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -634,8 +646,8 @@ private struct EntryEditorView: View {
     }
 }
 
-private func sameIPv6(_ lhs: String, _ rhs: String) -> Bool {
-    if let left = canonicalIPv6(lhs), let right = canonicalIPv6(rhs) { return left == right }
+private func sameHost(_ lhs: String, _ rhs: String) -> Bool {
+    if let left = canonicalHost(lhs), let right = canonicalHost(rhs) { return left == right }
     return lhs == rhs
 }
 
@@ -645,8 +657,8 @@ struct StatusMenuView: View {
 
     var body: some View {
         Text("Wi-Fi 出口管理")
-        Label(model.isEnabled ? "IPv6 白名单管理已开启" : "IPv6 白名单管理未开启", systemImage: model.isEnabled ? "checkmark.circle" : "pause.circle")
-        Text("\(model.entries.filter(\.enabled).count) 个地址已启用")
+        Label(model.isEnabled ? "IP 白名单管理已开启" : "IP 白名单管理未开启", systemImage: model.isEnabled ? "checkmark.circle" : "pause.circle")
+        Text("\(model.entries.filter(\.enabled).count) 个地址已勾选")
         if model.broadDefaultGateway != nil { Label("存在默认 IPv6 直连路由", systemImage: "exclamationmark.triangle") }
         Divider()
         Button(model.isEnabled ? "停止管理" : "开启管理") {

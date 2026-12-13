@@ -22,9 +22,16 @@ final class AppModel: ObservableObject {
         let saved = UserDefaults.standard.string(forKey: "routeInterfaceMode") ?? automaticInterfaceMode
         return isValidInterfaceMode(saved) ? saved : automaticInterfaceMode
     }()
+    @Published private(set) var ipv4Mode: String = {
+        let saved = UserDefaults.standard.string(forKey: "routeIPv4Mode") ?? automaticInterfaceMode
+        return isValidInterfaceMode(saved) ? saved : automaticInterfaceMode
+    }()
+    @Published private(set) var pauseIPv4 = UserDefaults.standard.bool(forKey: "pauseIPv4")
+    @Published private(set) var pauseIPv6 = UserDefaults.standard.bool(forKey: "pauseIPv6")
+    @Published private(set) var gateway4Text = "开启后检测"
+    @Published private(set) var activeIPv4Interface: String?
     @Published private(set) var interfaces: [NetInterface] = []
     @Published private(set) var activeInterface: String? = nil
-    @Published private(set) var onLinkCount = 0
 
     @Published private(set) var weChatEnabled = false
     @Published private(set) var weChatStatus = "自动维护已关闭"
@@ -43,7 +50,9 @@ final class AppModel: ObservableObject {
     private var discoveryURL: URL { dataDirectory.appendingPathComponent("wechat-discovery.json") }
     var automaticWeChatCount: Int { entries.filter(\.isWeChatAutomatic).count }
     private var effectiveAddresses: [String] {
-        entries.filter { $0.enabled && (!$0.isWeChatAutomatic || weChatEnabled) }.map(\.address)
+        entries.filter {
+            $0.enabled && !($0.isIPv4 ? pauseIPv4 : pauseIPv6) && (!$0.isWeChatAutomatic || weChatEnabled)
+        }.map(\.address)
     }
 
     private let service = RouteService()
@@ -59,7 +68,7 @@ final class AppModel: ObservableObject {
     init() {
         loadEntries()
         loadDiscoverySettings()
-        log("已载入 \(entries.count) 个 IPv6 地址；应用不会自动启用路由")
+        log("已载入 \(entries.count) 个 IP 地址，应用不会自动启用路由")
         timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
@@ -89,7 +98,7 @@ final class AppModel: ObservableObject {
     private func normalized(_ values: [WhitelistEntry]) -> [WhitelistEntry] {
         var seen = Set<String>()
         return values.compactMap { entry in
-            guard let address = canonicalIPv6(entry.address), seen.insert(address).inserted else { return nil }
+            guard let address = canonicalHost(entry.address), seen.insert(address).inserted else { return nil }
             var entry = entry
             entry.address = address
             return entry
@@ -116,11 +125,11 @@ final class AppModel: ObservableObject {
     }
 
     func addEntry(address: String, name: String) -> String? {
-        guard let canonical = canonicalIPv6(address) else {
-            return "请输入单个 IPv6 地址。支持 /128；不支持 IPv4、其他网段、链路本地地址或接口后缀。"
+        guard let canonical = canonicalHost(address) else {
+            return "请输入单个 IPv4 或 IPv6 地址，可带 /32 或 /128，请勿填写端口。"
         }
         guard entries.count < 256 else { return "白名单最多支持 256 个地址。" }
-        guard !entries.contains(where: { $0.address == canonical }) else { return "这个 IPv6 已经在白名单中。" }
+        guard !entries.contains(where: { $0.address == canonical }) else { return "这个 IP 已经在白名单中。" }
         let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let prior = entries
         entries.append(WhitelistEntry(address: canonical, name: label.isEmpty ? "手动添加" : label, sources: ["手动添加"]))
@@ -132,17 +141,23 @@ final class AppModel: ObservableObject {
     }
 
     func updateEntry(_ entry: WhitelistEntry) {
-        guard let canonical = canonicalIPv6(entry.address) else {
-            lastError = "IPv6 地址无效；只接受单个可路由 IPv6 主机地址。"
+        guard let canonical = canonicalHost(entry.address) else {
+            lastError = "请填写单个可路由的 IPv4 或 IPv6 地址。"
             return
         }
         guard !entries.contains(where: { $0.id != entry.id && $0.address == canonical }) else {
-            lastError = "这个 IPv6 已存在于其他白名单条目。"
+            lastError = "这个 IP 已存在于其他白名单条目。"
             return
         }
         guard let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
         let prior = entries
         var updated = entry
+        if entries[index].address != canonical {
+            updated.automaticSource = nil
+            updated.sources = ["手动编辑"]
+            updated.firstSeen = nil
+            updated.lastSeen = nil
+        }
         updated.address = canonical
         if updated.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { updated.name = "未命名" }
         entries[index] = updated
@@ -151,7 +166,7 @@ final class AppModel: ObservableObject {
     }
 
     func deleteEntry(_ entry: WhitelistEntry) {
-        guard excludeFromDiscovery(entry.address) else { return }
+        guard entry.isIPv4 || excludeFromDiscovery(entry.address) else { return }
         let prior = entries
         entries.removeAll { $0.id == entry.id }
         guard saveEntries() else { entries = prior; return }
@@ -219,7 +234,7 @@ final class AppModel: ObservableObject {
                 syncAgain = false
                 let addresses = effectiveAddresses
                 do {
-                    let response = try await service.request(HelperRequest(command: "update", addresses: addresses, interface: interfaceMode))
+                    let response = try await service.request(HelperRequest(command: "update", addresses: addresses, ipv4Mode: ipv4Mode, interface: interfaceMode))
                     accept(response)
                     if response.ok && addresses == effectiveAddresses { needsRouteSync = false }
                 } catch { report(error.localizedDescription) }
@@ -230,14 +245,14 @@ final class AppModel: ObservableObject {
 
     func activate() {
         guard !isBusy else { return }
-        guard !effectiveAddresses.isEmpty || weChatEnabled else { lastError = "请先启用至少一个白名单地址。"; return }
+        guard !effectiveAddresses.isEmpty || (weChatEnabled && !pauseIPv6) else { lastError = "请先勾选地址，确认对应的 IPv4 或 IPv6 出口未暂停。"; return }
         isBusy = true
         lastError = nil
         statusText = "正在准备路由服务，请完成 macOS 管理员授权…"
         Task {
             do {
                 try await ensureHelper()
-                let response = try await service.request(HelperRequest(command: "enable", addresses: effectiveAddresses, interface: interfaceMode))
+                let response = try await service.request(HelperRequest(command: "enable", addresses: effectiveAddresses, ipv4Mode: ipv4Mode, interface: interfaceMode))
                 accept(response)
                 if response.ok { log("已启用白名单；每 3 秒自动检查出口网卡与网关") }
                 nextDiscovery = .distantPast
@@ -259,11 +274,22 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func setInterfaceMode(_ mode: String) {
-        guard isValidInterfaceMode(mode), mode != interfaceMode else { return }
-        interfaceMode = mode
-        UserDefaults.standard.set(mode, forKey: "routeInterfaceMode")
-        log(mode == automaticInterfaceMode ? "出口网卡改为自动（优先有线）" : "出口网卡固定为 \(mode)")
+    func setInterfaceMode(_ mode: String, ipv4: Bool) {
+        let pause = mode == "paused"
+        guard pause || isValidInterfaceMode(mode) else { return }
+        let defaults = UserDefaults.standard
+        if ipv4 {
+            pauseIPv4 = pause
+            if !pause { ipv4Mode = mode }
+            defaults.set(ipv4Mode, forKey: "routeIPv4Mode")
+            defaults.set(pause, forKey: "pauseIPv4")
+        } else {
+            pauseIPv6 = pause
+            if !pause { interfaceMode = mode }
+            defaults.set(interfaceMode, forKey: "routeInterfaceMode")
+            defaults.set(pause, forKey: "pauseIPv6")
+        }
+        log((ipv4 ? "IPv4" : "IPv6") + (pause ? " 路由已暂停" : " 出口改为 " + interfaceTitle(mode)))
         if isEnabled { syncEntries() }
     }
 
@@ -339,7 +365,8 @@ final class AppModel: ObservableObject {
             throw LocalServiceError.unavailable(detail)
         }
         for _ in 0..<20 {
-            if let response = try? await service.request(HelperRequest(command: "status")) {
+            if let response = try? await service.request(HelperRequest(command: "status")),
+               response.status?.protocolVersion == helperProtocolVersion {
                 accept(response)
                 return
             }
@@ -352,7 +379,8 @@ final class AppModel: ObservableObject {
         guard !refreshing, !isBusy, !shuttingDown else { return }
         refreshing = true
         Task {
-            if let response = try? await service.request(HelperRequest(command: "status")) {
+            if let response = try? await service.request(HelperRequest(command: "status")),
+               response.status?.protocolVersion == helperProtocolVersion {
                 accept(response)
                 if needsRouteSync && !syncingEntries { syncEntries() }
             } else {
@@ -396,15 +424,21 @@ final class AppModel: ObservableObject {
     private func display(_ status: HelperStatus) {
         if let previous = lastStatus, previous.wifiGateway != status.wifiGateway || previous.interface != status.interface {
             if let gateway = status.wifiGateway {
-                log("出口网卡 \(status.interface ?? "en0")，网关 \(gateway)")
+                log("IPv6 出口网卡 \(status.interface ?? "en0")，网关 \(gateway)")
             } else {
-                log("所选网卡当前没有 IPv6 网关，暂停添加路由")
+                log("所选网卡当前没有 IPv6 网关，暂停添加 IPv6 路由")
             }
+        }
+        if let previous = lastStatus, previous.ipv4Gateway != status.ipv4Gateway || previous.ipv4Interface != status.ipv4Interface,
+           let gateway = status.ipv4Gateway, let device = status.ipv4Interface {
+            log("IPv4 出口网卡 \(device)，网关 \(gateway)")
         }
         if let found = status.interfaces { interfaces = found }
         activeInterface = status.interface
+        activeIPv4Interface = status.ipv4Interface
+        let hasIPv4Targets = entries.contains { $0.isIPv4 && $0.enabled }
+        gateway4Text = status.ipv4Gateway ?? (!hasIPv4Targets ? "没有已选地址" : status.enabled ? "等待网关" : "开启后检测")
         let onLink = Set(status.onLink ?? [])
-        onLinkCount = onLink.count
         let firstConnection = lastStatus == nil
         lastStatus = status
         isEnabled = status.enabled
@@ -414,18 +448,19 @@ final class AppModel: ObservableObject {
         var nextRouteStatus: [String: String] = [:]
         for entry in entries {
             if !entry.enabled { nextRouteStatus[entry.address] = "未勾选" }
+            else if (entry.isIPv4 ? pauseIPv4 : pauseIPv6) { nextRouteStatus[entry.address] = "已暂停" }
             else if entry.isWeChatAutomatic && !weChatEnabled { nextRouteStatus[entry.address] = "自动维护已暂停" }
             else if active.contains(entry.address) { nextRouteStatus[entry.address] = "直连中" }
             else if status.enabled && onLink.contains(entry.address) { nextRouteStatus[entry.address] = "同网段直连" }
-            else if status.conflicts.contains(where: { $0.contains(entry.address) }) { nextRouteStatus[entry.address] = "路由冲突" }
-            else if status.enabled && status.wifiGateway == nil { nextRouteStatus[entry.address] = "等待 IPv6" }
+            else if status.conflicts.contains(where: { $0.hasSuffix("：" + entry.address) }) { nextRouteStatus[entry.address] = "路由冲突" }
+            else if status.enabled && entry.isIPv4 && status.ipv4Gateway == nil { nextRouteStatus[entry.address] = "等待 IPv4" }
+            else if status.enabled && !entry.isIPv4 && status.wifiGateway == nil { nextRouteStatus[entry.address] = "等待 IPv6" }
             else if status.enabled { nextRouteStatus[entry.address] = "待应用" }
             else { nextRouteStatus[entry.address] = "待启用" }
         }
         if nextRouteStatus != routeStatus { routeStatus = nextRouteStatus }
         if status.enabled {
-            statusText = status.wifiGateway == nil ? "等待支持 IPv6 的网络" :
-                "正在管理 \(status.activeRoutes.count) 条直连路由" + (onLink.isEmpty ? "" : "，\(onLink.count) 个同网段直连")
+            statusText = "正在管理 \(status.activeRoutes.count) 条直连路由" + (onLink.isEmpty ? "" : "，\(onLink.count) 个同网段直连")
         } else { statusText = helperReady ? "管理已停用 · 路由服务就绪" : "尚未启用路由管理" }
         broadDefaultGateway = status.broadDefaults.first(where: { $0.flags.contains("S") })?.gateway
         if !status.broadDefaults.isEmpty {
@@ -472,14 +507,14 @@ final class AppModel: ObservableObject {
     }
 
     func copyDirectRules() {
-        let rules = effectiveAddresses.map { "IP-CIDR,\($0)/128,DIRECT,no-resolve" }.joined(separator: "\n")
+        let rules = effectiveAddresses.map(directRule).joined(separator: "\n")
         guard !rules.isEmpty else { lastError = "请先勾选需要直连的地址。"; return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(rules, forType: .string)
-        log("已复制 \(entries.filter(\.enabled).count) 条 Shadowrocket 直连规则，请放在其他可能命中的规则之前")
+        log("已复制 \(effectiveAddresses.count) 条 Shadowrocket 直连规则，请放在其他可能命中的规则之前")
         let alert = NSAlert()
         alert.messageText = "直连规则已复制"
-        alert.informativeText = "将这些规则粘贴到 Shadowrocket 当前配置的 [Rule] 区段顶部。使用系统 HTTP/HTTPS 代理的应用，也需要对应的 DIRECT 规则。\n\n这些规则只声明白名单直连，不会开启 IPv6 或保证其他流量经过代理。"
+        alert.informativeText = "将这些规则粘贴到 Shadowrocket 当前配置的 [Rule] 区段顶部。使用系统 HTTP/HTTPS 代理的应用，也需要对应的 DIRECT 规则。\n\n这些规则适用于按配置分流。全局代理模式下请单独核对实际出口。"
         alert.addButton(withTitle: "知道了")
         alert.runModal()
     }

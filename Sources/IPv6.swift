@@ -26,3 +26,24 @@ func canonicalIPv6(_ input: String) -> String? {
 }
 
 let ipv6ValidationExplanation = "请输入单个 IPv6 地址（可带方括号或 /128）。不接受域名、其他网段、带 % 接口的地址、链路本地地址、未指定地址、回环、多播或 IPv4 映射/兼容地址。"
+
+/// Accept only a dotted-quad unicast host. Never pass user text to route(8).
+func canonicalIPv4(_ input: String) -> String? {
+    var host = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    if host.hasSuffix("/32") { host.removeLast(3) }
+    guard !host.contains("\0"), host.utf8.count <= 15 else { return nil }
+    var parsed = in_addr()
+    guard inet_pton(AF_INET, host, &parsed) == 1 else { return nil }
+    let value = UInt32(bigEndian: parsed.s_addr)
+    let first = value >> 24
+    guard first > 0, first != 127, first < 224, value >> 16 != 0xa9fe else { return nil }
+    return host
+}
+
+func canonicalHost(_ input: String) -> String? {
+    input.contains(":") ? canonicalIPv6(input) : canonicalIPv4(input)
+}
+
+func directRule(_ address: String) -> String {
+    "IP-CIDR,\(address)/\(address.contains(":") ? 128 : 32),DIRECT,no-resolve"
+}

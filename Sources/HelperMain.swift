@@ -21,7 +21,7 @@ private func monotonicNow() -> TimeInterval { ProcessInfo.processInfo.systemUpti
 
 // Read output while the child runs so neither a full pipe nor a stuck command
 // can indefinitely block cleanup or the heartbeat watchdog.
-private func run(_ executable: String, _ arguments: [String]) -> CommandResult {
+private func systemRun(_ executable: String, _ arguments: [String]) -> CommandResult {
     let result = BoundedCommandRunner.run(executable, arguments, timeout: subprocessTimeout, outputLimit: 2_097_152)
     return CommandResult(status: result.code, output: result.output, timedOut: result.code == -2)
 }
@@ -61,15 +61,14 @@ private func gatewayZone(_ gateway: String) -> String? {
 }
 
 private func routeAddress(_ destination: String) -> String? {
-    let value = destination.hasSuffix("/128") ? String(destination.dropLast(4)) : destination
-    return canonicalIPv6(value)
+    canonicalHost(destination)
 }
 
 private func parseRoutes(_ text: String) -> [RouteRecord] {
     text.split(whereSeparator: \.isNewline).compactMap { line in
         let parts = line.split(whereSeparator: \.isWhitespace).map(String.init)
         guard parts.count >= 4, parts[2].contains("U"),
-              parts[0] == "default" || parts[0].contains(":") else { return nil }
+              parts[0] == "default" || parts[0].contains(":") || canonicalIPv4(parts[0]) != nil else { return nil }
         return RouteRecord(destination: parts[0], gateway: parts[1], flags: parts[2], interface: parts[3])
     }
 }
@@ -123,8 +122,9 @@ private func currentWiFiGateway(routes: [RouteRecord], ifconfig: String, scopedR
 }
 
 private func isOwnedMatch(_ route: RouteRecord, address: String, gateway: String, interface: String = "en0") -> Bool {
-    routeAddress(route.destination) == address && route.interface == interface &&
-    canonicalGateway(route.gateway, interface: interface) == gateway && route.flags.contains("S") &&
+    let router = address.contains(":") ? canonicalGateway(route.gateway, interface: interface) : canonicalIPv4(route.gateway)
+    return isPhysicalInterfaceName(interface) && routeAddress(route.destination) == address &&
+    route.interface == interface && router == gateway && route.flags.contains("S") &&
     route.flags.contains("H") && route.flags.contains("G") && !route.flags.contains("I") &&
     !route.flags.contains("R") && !route.flags.contains("B")
 }
@@ -153,7 +153,11 @@ private func broadDefaults(_ routes: [RouteRecord]) -> [RouteRecord] {
 }
 
 private final class RouteController {
+    private let run: (String, [String]) -> CommandResult
+    init(run: @escaping (String, [String]) -> CommandResult = systemRun) { self.run = run }
+
     var enabled = false
+    private(set) var ipv4Mode = automaticInterfaceMode
     private(set) var interfaceMode = automaticInterfaceMode
     private var desired: Set<String> = []
     private var owned: [String: String] = [:]
@@ -167,9 +171,9 @@ private final class RouteController {
     private var duplicates: [String] = []
     private(set) var status = HelperStatus()
 
-    private func snapshot() throws -> [RouteRecord] {
-        let result = run("/usr/sbin/netstat", ["-rn", "-f", "inet6"])
-        guard result.status == 0 && !result.timedOut else { throw helperError("无法读取 IPv6 路由表") }
+    private func snapshot(ipv4: Bool = false) throws -> [RouteRecord] {
+        let result = run("/usr/sbin/netstat", ["-rn", "-f", ipv4 ? "inet" : "inet6"])
+        guard result.status == 0 && !result.timedOut else { throw helperError(ipv4 ? "无法读取 IPv4 路由表" : "无法读取 IPv6 路由表") }
         return parseRoutes(result.output)
     }
 
@@ -178,8 +182,8 @@ private final class RouteController {
         var unique = Set<String>()
         var repeats = Set<String>()
         for value in values {
-            guard let address = canonicalIPv6(value), !value.contains("%"), !value.contains("/") else {
-                throw helperError("无效 IPv6 主机地址：\(value.prefix(100))")
+            guard let address = canonicalHost(value), !value.contains("%"), !value.contains("/") else {
+                throw helperError("无效 IP 主机地址：\(value.prefix(100))")
             }
             if !unique.insert(address).inserted { repeats.insert(address) }
         }
@@ -187,9 +191,13 @@ private final class RouteController {
         duplicates = repeats.sorted().map { "重复地址已合并：\($0)" }
     }
 
-    func setInterfaceMode(_ value: String) throws {
-        guard isValidInterfaceMode(value) else { throw helperError("无效的网卡选择：\(value.prefix(20))") }
+    func configure(_ addresses: [String], ipv6: String?, ipv4: String?) throws {
+        let value = ipv6 ?? interfaceMode
+        let mode4 = ipv4 ?? ipv4Mode
+        guard isValidInterfaceMode(value), isValidInterfaceMode(mode4) else { throw helperError("无效的网卡选择") }
+        try setAddresses(addresses)
         interfaceMode = value
+        ipv4Mode = mode4
     }
 
     private func forget(_ address: String) {
@@ -213,15 +221,16 @@ private final class RouteController {
     // route we installed is still present. Existing routes are never adopted.
     private func deleteOwned(_ address: String, gateway: String) throws {
         let interface = ownedInterfaces[address] ?? gatewayZone(gateway) ?? "en0"
-        let fresh = try snapshot()
+        let ipv4 = !address.contains(":")
+        let fresh = try snapshot(ipv4: ipv4)
         let exact = exactUnscopedRoutes(fresh, address: address)
         guard exact.count == 1, isOwnedMatch(exact[0], address: address, gateway: gateway, interface: interface) else {
             forget(address)
             if !exact.isEmpty { throw helperError("路由已被其他程序修改，已停止管理：\(address)") }
             return
         }
-        let result = run("/sbin/route", ["-n", "delete", "-inet6", "-host", address, gateway])
-        let remaining = try snapshot()
+        let result = run("/sbin/route", ["-n", "delete", ipv4 ? "-inet" : "-inet6", "-host", address, gateway])
+        let remaining = try snapshot(ipv4: ipv4)
         if !remaining.contains(where: { isOwnedMatch($0, address: address, gateway: gateway, interface: interface) }) {
             forget(address)
         } else {
@@ -229,11 +238,90 @@ private final class RouteController {
         }
     }
 
+    private func maintain(ipv4: Bool, initialRoutes: [RouteRecord], interface: String?,
+                          gateway: String?, fingerprint: String?, onLink: Set<String>,
+                          mutations: inout Int, errors: inout [String], conflicts: inout [String]) throws {
+        var routes = initialRoutes
+        // Always retire stale owned routes, including after the interface loses its gateway.
+        for (address, oldGateway) in owned.sorted(by: { $0.key < $1.key }) where (!address.contains(":")) == ipv4 {
+            let oldInterface = ownedInterfaces[address] ?? gatewayZone(oldGateway) ?? "en0"
+            let exact = exactUnscopedRoutes(routes, address: address)
+            if exact.count != 1 || !isOwnedMatch(exact[0], address: address, gateway: oldGateway, interface: oldInterface) {
+                forget(address)
+                if !exact.isEmpty { conflicts.append("已有路由由其他程序管理：\(address)") }
+                continue
+            }
+            if !enabled || !desired.contains(address) || onLink.contains(address) ||
+                routeNetworkChanged(oldGateway: oldGateway, oldFingerprint: ownedFingerprints[address],
+                                    gateway: gateway, fingerprint: fingerprint) {
+                do { try deleteOwned(address, gateway: oldGateway) }
+                catch { errors.append(error.localizedDescription) }
+            }
+        }
+        let pending = desired.filter { !$0.contains(":") == ipv4 && owned[$0] == nil && !onLink.contains($0) }
+        if enabled, !pending.isEmpty, let gateway, let fingerprint, let interface {
+            routes = try snapshot(ipv4: ipv4)
+            for address in pending.sorted() {
+                var exact = exactUnscopedRoutes(routes, address: address)
+                if !exact.isEmpty {
+                    if !ipv4 && exact.count == 1 && isStrandedWiFiRoute(exact[0], address: address, currentGateway: gateway, routes: routes) {
+                        if mutations >= 16 { continue }
+                        // Recheck before deleting, never delete an ambiguous or changed rule.
+                        routes = try snapshot(ipv4: ipv4)
+                        exact = exactUnscopedRoutes(routes, address: address)
+                        if exact.count == 1 && isStrandedWiFiRoute(exact[0], address: address, currentGateway: gateway, routes: routes) {
+                            let removed = run("/sbin/route", ["-n", "delete", "-inet6", "-host", address, exact[0].gateway])
+                            mutations += 1
+                            routes = try snapshot(ipv4: ipv4)
+                            if removed.status != 0 || !exactUnscopedRoutes(routes, address: address).isEmpty {
+                                errors.append("失效 Wi-Fi 路由清理失败：\(address)")
+                                continue
+                            }
+                        } else {
+                            conflicts.append("路由在恢复前已变化，保留：\(address)")
+                            continue
+                        }
+                    } else {
+                        // Existing conflicts need no per-address subprocess.
+                        conflicts.append("保留已有主机路由，未覆盖：\(address)")
+                        continue
+                    }
+                }
+                if mutations >= 16 { continue }
+                routes = try snapshot(ipv4: ipv4)
+                if !exactUnscopedRoutes(routes, address: address).isEmpty {
+                    conflicts.append("保留已有主机路由，未覆盖：\(address)")
+                    continue
+                }
+                mutations += 1
+                let result = run("/sbin/route", ["-n", "add", ipv4 ? "-inet" : "-inet6", "-host", address, gateway, "-static"])
+                guard result.status == 0 && !result.timedOut else {
+                    errors.append("添加路由失败：\(address)")
+                    continue
+                }
+                owned[address] = gateway
+                ownedFingerprints[address] = fingerprint
+                ownedInterfaces[address] = interface
+                routes = try snapshot(ipv4: ipv4)
+                if !routes.contains(where: { isOwnedMatch($0, address: address, gateway: gateway, interface: interface) }) {
+                    forget(address)
+                    errors.append("未能确认路由生效：\(address)")
+                }
+            }
+        }
+    }
+
     func reconcile() {
         var errors: [String] = []
         var conflicts = duplicates
         do {
-            var routes = try snapshot()
+            // An unavailable IPv6 table must not prevent IPv4-only management.
+            var routes: [RouteRecord] = []
+            var haveIPv6Table = false
+            do {
+                routes = try snapshot()
+                haveIPv6Table = true
+            } catch { errors.append(error.localizedDescription) }
             // Find every physical interface, the router of each one that has
             // IPv6, then the one to use ("auto": wired before Wi-Fi).
             let allInterfaces = run("/sbin/ifconfig", [])
@@ -261,75 +349,39 @@ private final class RouteController {
             // them through the router.
             let onLink = Set(desired.filter { isOnLink($0, prefixes: chosen?.prefixes ?? []) })
 
-            // Always retire stale owned routes, including after the interface loses IPv6.
-            for (address, oldGateway) in owned.sorted(by: { $0.key < $1.key }) {
-                let oldInterface = ownedInterfaces[address] ?? gatewayZone(oldGateway) ?? "en0"
-                let exact = exactUnscopedRoutes(routes, address: address)
-                if exact.count != 1 || !isOwnedMatch(exact[0], address: address, gateway: oldGateway, interface: oldInterface) {
-                    forget(address)
-                    if !exact.isEmpty { conflicts.append("已有路由由其他程序管理：\(address)") }
-                    continue
-                }
-                if !enabled || !desired.contains(address) || onLink.contains(address) ||
-                    routeNetworkChanged(oldGateway: oldGateway, oldFingerprint: ownedFingerprints[address],
-                                        gateway: gateway, fingerprint: fingerprint) {
-                    do { try deleteOwned(address, gateway: oldGateway) }
-                    catch { errors.append(error.localizedDescription) }
-                }
-            }
-            routes = try snapshot()
-
-            if enabled, let gateway, let fingerprint, let interface {
-                var mutations = 0
-                for address in desired.sorted() where owned[address] == nil && !onLink.contains(address) {
-                    var exact = exactUnscopedRoutes(routes, address: address)
-                    if !exact.isEmpty {
-                        if exact.count == 1 && isStrandedWiFiRoute(exact[0], address: address, currentGateway: gateway, routes: routes) {
-                            if mutations >= 16 { continue }
-                            // Recheck before deleting, never delete an ambiguous or changed rule.
-                            routes = try snapshot()
-                            exact = exactUnscopedRoutes(routes, address: address)
-                            if exact.count == 1 && isStrandedWiFiRoute(exact[0], address: address, currentGateway: gateway, routes: routes) {
-                                let removed = run("/sbin/route", ["-n", "delete", "-inet6", "-host", address, exact[0].gateway])
-                                mutations += 1
-                                routes = try snapshot()
-                                if removed.status != 0 || !exactUnscopedRoutes(routes, address: address).isEmpty {
-                                    errors.append("失效 Wi-Fi 路由清理失败：\(address)")
-                                    continue
-                                }
-                            } else {
-                                conflicts.append("路由在恢复前已变化，保留：\(address)")
-                                continue
-                            }
-                        } else {
-                            // Existing conflicts need no per-address subprocess.
-                            conflicts.append("保留已有主机路由，未覆盖：\(address)")
-                            continue
+            var mutations = 0
+            var chosen4: NetInterface?
+            var local4 = Set<String>()
+            // Retire old /32 routes even after the last IPv4 entry is removed.
+            if desired.contains(where: { !$0.contains(":") }) || owned.keys.contains(where: { !$0.contains(":") }) {
+                do {
+                    let routes4 = try snapshot(ipv4: true)
+                    for i in physical.indices where physical[i].hasIPv4 {
+                        let nic = physical[i]
+                        let lookup = run("/sbin/route", ["-n", "get", "-inet", "-ifscope", nic.name, "default"])
+                        if lookup.status == 0 && !lookup.timedOut {
+                            physical[i].ipv4Gateway = physicalIPv4Gateway(nic, routes: routes4, lookup: lookup.output)
                         }
                     }
-                    if mutations >= 16 { continue }
-                    routes = try snapshot()
-                    if !exactUnscopedRoutes(routes, address: address).isEmpty {
-                        conflicts.append("保留已有主机路由，未覆盖：\(address)")
-                        continue
+                    chosen4 = pickIPv4Interface(mode: ipv4Mode, candidates: physical)
+                    let prefixes = chosen4?.ipv4Prefixes ?? []
+                    local4 = Set(desired.filter { host in
+                        !host.contains(":") && prefixes.contains { $0.contains(host) }
+                    })
+                    let signature = chosen4.map { nic in
+                        nic.name + "|" + prefixes.map { "\($0.address)/\($0.mask)" }.sorted().joined(separator: ",")
                     }
-                    mutations += 1
-                    let result = run("/sbin/route", ["-n", "add", "-inet6", "-host", address, gateway, "-static"])
-                    guard result.status == 0 && !result.timedOut else {
-                        errors.append("添加路由失败：\(address)")
-                        continue
-                    }
-                    owned[address] = gateway
-                    ownedFingerprints[address] = fingerprint
-                    ownedInterfaces[address] = interface
-                    routes = try snapshot()
-                    if !routes.contains(where: { isOwnedMatch($0, address: address, gateway: gateway, interface: interface) }) {
-                        forget(address)
-                        errors.append("未能确认路由生效：\(address)")
-                    }
-                }
+                    try maintain(ipv4: true, initialRoutes: routes4, interface: chosen4?.name,
+                                 gateway: chosen4?.ipv4Gateway, fingerprint: signature, onLink: local4,
+                                 mutations: &mutations, errors: &errors, conflicts: &conflicts)
+                } catch { errors.append(error.localizedDescription) }
             }
-            routes = try snapshot()
+            if haveIPv6Table {
+                try maintain(ipv4: false, initialRoutes: routes, interface: interface, gateway: gateway,
+                             fingerprint: fingerprint, onLink: onLink, mutations: &mutations,
+                             errors: &errors, conflicts: &conflicts)
+                routes = try snapshot()
+            }
             // Never mistake one of our /128 exceptions for the ordinary public
             // route. No packets are sent by this route-table query.
             let candidates = ["2606:4700:4700::1111", "2001:4860:4860::8888"] +
@@ -348,7 +400,8 @@ private final class RouteController {
                 broadDefaults: broadDefaults(routes), defaultIPv6Interface: primary,
                 updatedAt: Date().timeIntervalSince1970,
                 protocolVersion: helperProtocolVersion, interfaceMode: interfaceMode, interface: interface,
-                interfaces: physical, onLink: onLink.sorted())
+                interfaces: physical, ipv4Gateway: chosen4?.ipv4Gateway, ipv4Interface: chosen4?.name,
+                onLink: onLink.union(local4).sorted())
         } catch {
             status.enabled = enabled
             status.protocolVersion = helperProtocolVersion
@@ -559,14 +612,14 @@ private func selfTest() throws {
     try check(isValidInterfaceMode("auto") && isValidInterfaceMode("en12") && !isValidInterfaceMode("utun9") &&
               !isValidInterfaceMode("en") && !isValidInterfaceMode("en0;x") && !isValidInterfaceMode("bridge0"), "interface mode limits")
     let ifAll = "lo0: flags=8049<UP,LOOPBACK,RUNNING> mtu 16384\n\tinet6 ::1 prefixlen 128\n" +
-        "en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tinet6 2408:8642::18 prefixlen 64 autoconf\n\tstatus: active\n" +
-        "en9: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tinet6 fe80::1%en9 prefixlen 64 scopeid 0x28\n\tinet6 2001:da8:e000:7705:7b::76 prefixlen 64 autoconf secured\n\tstatus: active\n" +
+        "en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tinet6 2001:db8::18 prefixlen 64 autoconf\n\tstatus: active\n" +
+        "en9: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tinet6 fe80::1%en9 prefixlen 64 scopeid 0x28\n\tinet6 2001:db8:1:5:7b::76 prefixlen 64 autoconf secured\n\tstatus: active\n" +
         "en4: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tstatus: inactive\n" +
         "utun9: flags=8051<UP,POINTOPOINT,RUNNING> mtu 4064\n\tinet6 fd00:1234:ffff::10 prefixlen 64\n"
     let ports = "Hardware Port: Wi-Fi\nDevice: en0\nEthernet Address: x\n\nHardware Port: AX88179B\nDevice: en9\n\nHardware Port: Ethernet Adapter (en4)\nDevice: en4\n"
     var found = discoverInterfaces(ifconfig: ifAll, hardwarePorts: ports)
     try check(found.map(\.name) == ["en4", "en9", "en0"] && found[2].isWiFi && !found[0].active, "discover physical interfaces, Wi-Fi last")
-    try check(found[1].prefixes == [IPv6Prefix(address: "2001:da8:e000:7705:7b::76", prefixLength: 64)], "global prefixes only")
+    try check(found[1].prefixes == [IPv6Prefix(address: "2001:db8:1:5:7b::76", prefixLength: 64)], "global prefixes only")
     try check(pickInterface(mode: "auto", candidates: found) == nil, "no gateway, no interface")
     found[1].gateway = "fe80::9%en9"; found[2].gateway = "fe80::1%en0"
     try check(pickInterface(mode: "auto", candidates: found)?.name == "en9", "auto prefers wired")
@@ -574,8 +627,8 @@ private func selfTest() throws {
     try check(pickInterface(mode: "en4", candidates: found) == nil, "manual choice without IPv6 waits")
     found[1].gateway = nil
     try check(pickInterface(mode: "auto", candidates: found)?.name == "en0", "auto falls back to Wi-Fi")
-    try check(isOnLink("2001:da8:e000:7705:7087:cd20:8ec8:2e20", prefixes: found[1].prefixes), "same /64 is on-link")
-    try check(!isOnLink("2001:da8:e000:7706::1", prefixes: found[1].prefixes), "other /64 is not")
+    try check(isOnLink("2001:db8:1:5::2", prefixes: found[1].prefixes), "same /64 is on-link")
+    try check(!isOnLink("2001:db8:1:6::1", prefixes: found[1].prefixes), "other /64 is not")
     try check(isOnLink("2001:db8:0:1f::1", prefixes: [IPv6Prefix(address: "2001:db8:0:10::1", prefixLength: 60)]) &&
               !isOnLink("2001:db8:0:20::1", prefixes: [IPv6Prefix(address: "2001:db8:0:10::1", prefixLength: 60)]), "odd prefix lengths")
     let wiredRoute = RouteRecord(destination: "2001:db8::5", gateway: "fe80::9%en9", flags: "UGHS", interface: "en9")
@@ -605,6 +658,91 @@ private func selfTest() throws {
     try check(!isStrandedWiFiRoute(vpn, address: "2001:db8::2", currentGateway: "fe80::1%en0", routes: routes), "preserve scoped route")
     let oldDefault = RouteRecord(destination: "default", gateway: "fe80::9%en0", flags: "UGcIg", interface: "en0")
     try check(!isStrandedWiFiRoute(stranded, address: "2001:db8::2", currentGateway: "fe80::1%en0", routes: routes + [oldDefault]), "preserve still available gateway")
+    // Exercise both families through the production reconciler. This closure
+    // owns an in-memory routing table and never delegates commands to the OS.
+    let target4 = "203.0.113.8", target6 = "2001:db8:99::8"
+    try check(canonicalHost(target4 + "/32") == target4 && canonicalHost(target6 + "/128") == target6,
+              "host masks accepted by the editor")
+    for invalid in ["0.0.0.0", "127.2.3.4", "169.254.1.2", "224.0.0.1", "255.255.255.255",
+                    "1.2.3", "1.2.3.256", "1.2.3.4:80", "1.2.3.4/24", "1.2.3.4\0x", "example.org"] {
+        try check(canonicalHost(invalid) == nil, "reject invalid host " + invalid)
+    }
+    try check(directRule(target4) == "IP-CIDR,203.0.113.8/32,DIRECT,no-resolve" &&
+              directRule(target6).contains("/128,"), "per-family copy rules")
+
+    var router4 = "192.0.2.1", flags4 = "UGScg", linkUp = true, has6 = false
+    var installed: [String: String] = [:], changes: [[String]] = []
+    let fake = RouteController { tool, args in
+        func ok(_ output: String) -> CommandResult { CommandResult(status: 0, output: output, timedOut: false) }
+        switch tool {
+        case "/usr/sbin/networksetup": return ok(ports)
+        case "/sbin/ifconfig":
+            return ok("en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n" +
+                      "\tinet 192.0.2.7 netmask 0xffffff00 broadcast 192.0.2.255\n" +
+                      (has6 ? "\tinet6 2001:db8::7 prefixlen 64\n" : "") +
+                      "\tstatus: " + (linkUp ? "active" : "inactive") + "\n")
+        case "/usr/sbin/netstat":
+            let v4 = args.last == "inet"
+            let defaults = v4 ? "default link#9 UCSg utun3\ndefault \(router4) \(flags4) en0\n" :
+                "default fe80::1%en0 UGcIg en0\n"
+            return ok(defaults + installed.filter { $0.key.contains(":") != v4 }.values.joined(separator: "\n"))
+        case "/sbin/route" where args.contains("get"):
+            if !args.contains("-ifscope") { return ok("interface: utun3\n") }
+            return ok(args.contains("-inet") ? "gateway: \(router4)\ninterface: en0\n" : scoped)
+        case "/sbin/route" where args.contains("-host"):
+            changes.append(args)
+            let dst = args[4], gw = args[5]
+            if args[1] == "add" { installed[dst] = "\(dst) \(gw) UGHS en0" }
+            else if args[1] == "delete" { installed.removeValue(forKey: dst) }
+            return ok("")
+        default: return CommandResult(status: 1, output: "", timedOut: false)
+        }
+    }
+    try fake.configure([target4, target6, "192.0.2.20"], ipv6: "auto", ipv4: "en0")
+    fake.enabled = true
+    fake.reconcile()
+    try check(changes == [["-n", "add", "-inet", "-host", target4, router4, "-static"]] &&
+              fake.status.ipv4Interface == "en0" && fake.status.wifiGateway == nil &&
+              fake.status.onLink == ["192.0.2.20"], "IPv4-only network with VPN and LAN host")
+    flags4 = "UGScIg"
+    fake.reconcile()
+    try check(changes.count == 1, "scoped default preserves host route")
+    has6 = true
+    fake.reconcile()
+    try check(fake.status.activeRoutes.count == 2 && changes.last?[2] == "-inet6", "add IPv6 independently")
+    router4 = "192.0.2.254"
+    fake.reconcile()
+    try check(changes.count == 4 && changes[2][1] == "delete" && changes[3][5] == router4 &&
+              fake.status.activeRoutes.count == 2, "rebuild only IPv4 on router change")
+    for invalid in ["0.0.0.0/0", target4 + "/32", "192.0.2.1;echo"] {
+        do { try fake.setAddresses([invalid]); throw helperError("invalid input accepted") }
+        catch { try check(error.localizedDescription.contains("无效"), "strict helper address input") }
+    }
+    do { try fake.configure([], ipv6: "auto", ipv4: "utun3"); throw helperError("invalid mode accepted") }
+    catch { try check(error.localizedDescription.contains("无效"), "reject virtual interface") }
+    fake.reconcile()
+    try check(changes.count == 4, "invalid request leaves both families unchanged")
+    try fake.setAddresses([target6])
+    fake.reconcile()
+    try check(installed[target4] == nil && installed[target6] != nil, "remove final IPv4 selection")
+    try fake.setAddresses([target4, target6])
+    fake.reconcile()
+    linkUp = false
+    fake.reconcile()
+    try check(installed.isEmpty, "disconnect cleans up both families")
+    linkUp = true
+    fake.reconcile()
+    try check(installed.count == 2, "reconnect recreates both routes")
+    installed[target4] = "\(target4) 198.51.100.1 UGHS utun3"
+    fake.reconcile()
+    try check(!fake.status.conflicts.isEmpty, "foreign route shown as conflict")
+    fake.enabled = false
+    fake.reconcile()
+    try check(installed.count == 1 && installed[target4]?.hasSuffix("utun3") == true,
+              "shutdown preserves foreign host route")
+    try check(changes.allSatisfy { $0[3] == "-host" && $0[4] == ($0[2] == "-inet" ? target4 : target6) },
+              "never edit a default route or LAN address")
+
     let controller = RouteController()
     try controller.setAddresses(["2001:db8::1", "2001:0db8::1"])
     do { try controller.setAddresses(["::/0"]); throw helperError("range unexpectedly accepted") }
@@ -622,7 +760,7 @@ private func selfTest() throws {
     multiple.withUnsafeBytes { bytes in _ = send(pair[0], bytes.baseAddress, bytes.count, 0) }
     do { _ = try readRequest(pair[1]); throw helperError("extra request unexpectedly accepted") }
     catch { try check(error.localizedDescription.contains("一个请求"), "reject multiple requests per connection") }
-    print("Helper self-tests passed (routing parser, ownership, input limits and socket framing; no routes changed).")
+    print("Helper self-tests passed (dual-stack lifecycle, routing parser, ownership, input limits and socket framing; no routes changed).")
 }
 
 @main
@@ -667,20 +805,19 @@ private enum HelperMain {
                     let request = try readRequest(client)
                     switch request.command {
                     case "status":
-                        guard request.addresses == nil && request.gateway == nil && request.interface == nil else { throw helperError("status 不接受参数") }
+                        guard request.addresses == nil && request.gateway == nil && request.interface == nil && request.ipv4Mode == nil else { throw helperError("status 不接受参数") }
                     case "enable", "update":
                         guard let addresses = request.addresses, request.gateway == nil else { throw helperError("缺少白名单地址") }
-                        if let mode = request.interface { try controller.setInterfaceMode(mode) }
-                        try controller.setAddresses(addresses)
+                        try controller.configure(addresses, ipv6: request.interface, ipv4: request.ipv4Mode)
                         if request.command == "enable" { controller.enabled = true }
                         controller.reconcile()
                     case "disable", "stop":
-                        guard request.addresses == nil && request.gateway == nil && request.interface == nil else { throw helperError("不接受额外参数") }
+                        guard request.addresses == nil && request.gateway == nil && request.interface == nil && request.ipv4Mode == nil else { throw helperError("不接受额外参数") }
                         controller.enabled = false
                         controller.reconcile()
                         shouldStop = request.command == "stop"
                     case "removeBroadDefault":
-                        guard let gateway = request.gateway, request.addresses == nil, request.interface == nil else { throw helperError("缺少待删除的网关") }
+                        guard let gateway = request.gateway, request.addresses == nil, request.interface == nil && request.ipv4Mode == nil else { throw helperError("缺少待删除的网关") }
                         try controller.removeBroadDefault(gateway: gateway)
                         controller.reconcile()
                     default: throw helperError("不支持的命令")

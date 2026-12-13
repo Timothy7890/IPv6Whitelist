@@ -443,18 +443,19 @@ require((try FileManager.default.destinationOfSymbolicLink(atPath: link.path)).h
 require((try String(contentsOf: target, encoding: .utf8)).contains(paths.includeLine), "symlink target updated")
 
 // Live read against the real Controller: token comes from the environment.
-if let token = ProcessInfo.processInfo.environment["NETBRIDGE_LIVE_TOKEN"] {
+if let controller = ProcessInfo.processInfo.environment["NETBRIDGE_LIVE_URL"],
+   let token = ProcessInfo.processInfo.environment["NETBRIDGE_LIVE_TOKEN"] {
     let socks = ProcessInfo.processInfo.environment["NETBRIDGE_LIVE_SOCKS"] ?? ""
     print("route:", socks.isEmpty ? "direct" : socks)
-    let live = groupNetbridgeDevices(try await fetchNetbridgeTunnels(controller: "https://nbg.xingxingdiandian.xyz", token: token, socksProxy: socks))
+    let live = groupNetbridgeDevices(try await fetchNetbridgeTunnels(controller: controller, token: token, socksProxy: socks))
     for device in live {
         print(device.label, device.addresses.filter(\.primary).map(\.ip), device.forwards.map(\.publicAddress))
     }
-    let denied = try? await fetchNetbridgeTunnels(controller: "https://nbg.xingxingdiandian.xyz", token: "wrong-token-wrong-token", socksProxy: socks)
+    let denied = try? await fetchNetbridgeTunnels(controller: controller, token: "wrong-token-wrong-token", socksProxy: socks)
     require(denied == nil, "wrong token refused")
     if !socks.isEmpty {
         // A dead proxy must fail, which proves requests really go through the setting.
-        let dead = try? await fetchNetbridgeTunnels(controller: "https://nbg.xingxingdiandian.xyz", token: token, socksProxy: "127.0.0.1:9")
+        let dead = try? await fetchNetbridgeTunnels(controller: controller, token: token, socksProxy: "127.0.0.1:9")
         require(dead == nil, "dead proxy was bypassed")
     }
 }
