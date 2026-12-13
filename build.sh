@@ -6,7 +6,7 @@ app_bundle="$output_dir/IPv6 白名单.app"
 mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
 cd "$project_dir"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx15.0 \
-  Sources/Models.swift Sources/IPv6.swift Sources/Interfaces.swift Sources/CommandRunner.swift Sources/HelperMain.swift \
+  Sources/Models.swift Sources/IPv6.swift Sources/Interfaces.swift Sources/CommandRunner.swift Sources/PublicIPv6Routes.swift Sources/HelperMain.swift \
   -o "$app_bundle/Contents/MacOS/ipv6-route-helper"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macosx15.0 \
   Sources/Models.swift Sources/IPv6.swift Sources/Interfaces.swift Sources/SSHImporter.swift \
@@ -25,8 +25,8 @@ cat > "$app_bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.timo.IPv6Whitelist</string>
 <key>CFBundleExecutable</key><string>IPv6Whitelist</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.6.0</string>
-<key>CFBundleVersion</key><string>10</string>
+<key>CFBundleShortVersionString</key><string>1.7.0</string>
+<key>CFBundleVersion</key><string>11</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>CFBundleIconFile</key><string>AppIcon</string>

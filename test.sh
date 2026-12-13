@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 unset NETBRIDGE_LIVE_TOKEN NETBRIDGE_LIVE_URL
 mkdir -p build
 common=(-swift-version 5 Sources/Models.swift Sources/IPv6.swift Sources/Interfaces.swift)
-swiftc "${common[@]}" -parse-as-library Sources/CommandRunner.swift Sources/HelperMain.swift -o build/helper-tests
+swiftc "${common[@]}" -parse-as-library Sources/CommandRunner.swift Sources/PublicIPv6Routes.swift Sources/HelperMain.swift -o build/helper-tests
 build/helper-tests --self-test
 swiftc "${common[@]}" Sources/CommandRunner.swift Sources/DDNS.swift DDNSTests/main.swift -o build/ddns-tests
 build/ddns-tests

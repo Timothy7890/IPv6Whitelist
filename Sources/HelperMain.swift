@@ -11,7 +11,7 @@ private let clientDeadline: TimeInterval = 3
 private let heartbeatTimeout: TimeInterval = 90
 private var helperExitRequested: sig_atomic_t = 0
 
-private struct CommandResult {
+struct CommandResult {
     var status: Int32
     var output: String
     var timedOut: Bool
@@ -162,6 +162,8 @@ private final class RouteController {
     private let run: (String, [String]) -> CommandResult
     init(run: @escaping (String, [String]) -> CommandResult = systemRun) { self.run = run }
 
+    private lazy var publicRoutes = PublicIPv6Routes(run: run)
+    private var policy: PublicIPv6Policy = .system
     var enabled = false
     private(set) var ipv4Mode = automaticInterfaceMode
     private(set) var interfaceMode = automaticInterfaceMode
@@ -197,11 +199,14 @@ private final class RouteController {
         duplicates = repeats.sorted().map { "重复地址已合并：\($0)" }
     }
 
-    func configure(_ addresses: [String], ipv6: String?, ipv4: String?) throws {
+    func configure(_ addresses: [String], ipv6: String?, ipv4: String?,
+                   publicIPv6: PublicIPv6Policy = .system) throws {
+        guard publicIPv6.valid else { throw helperError("无效的白名单外 IPv6 出口") }
         let value = ipv6 ?? interfaceMode
         let mode4 = ipv4 ?? ipv4Mode
         guard isValidInterfaceMode(value), isValidInterfaceMode(mode4) else { throw helperError("无效的网卡选择") }
         try setAddresses(addresses)
+        policy = publicIPv6
         interfaceMode = value
         ipv4Mode = mode4
     }
@@ -412,11 +417,22 @@ private final class RouteController {
                                  mutations: &mutations, errors: &errors, conflicts: &conflicts)
                 } catch { errors.append(error.localizedDescription) }
             }
+            let targetPolicy = enabled ? policy : .system
+            var policyStatus = PublicIPv6Status(policy: targetPolicy)
+            if targetPolicy == .system && !publicRoutes.isEmpty {
+                policyStatus = publicRoutes.reconcile(.system, vpns: [], whitelist: []) { try snapshot() }
+                if let warning = policyStatus.warning { errors.append(warning) }
+            }
             if haveIPv6Table {
                 try maintain(ipv4: false, initialRoutes: routes, interface: interface, gateway: gateway,
                              fingerprint: fingerprint, onLink: onLink, mutations: &mutations,
                              errors: &errors, conflicts: &conflicts)
+                if targetPolicy != .system {
+                    policyStatus = publicRoutes.reconcile(targetPolicy, vpns: vpns, whitelist: desired) { try snapshot() }
+                }
                 routes = try snapshot()
+            } else {
+                policyStatus.warning = "无法核对 IPv6 路由表，请检查实际出口"
             }
             // Never mistake one of our /128 exceptions for the ordinary public
             // route. No packets are sent by this route-table query.
@@ -438,11 +454,12 @@ private final class RouteController {
                 protocolVersion: helperProtocolVersion, interfaceMode: interfaceMode, interface: interface,
                 interfaces: physical, vpns: vpns, ipv4Gateway: vpn4?.link ?? chosen4?.ipv4Gateway,
                 ipv4Interface: vpn4?.name ?? chosen4?.name,
-                onLink: onLink.union(local4).sorted())
+                onLink: onLink.union(local4).sorted(), publicIPv6: policyStatus)
         } catch {
             status.enabled = enabled
             status.protocolVersion = helperProtocolVersion
             status.interfaceMode = interfaceMode
+            status.publicIPv6 = PublicIPv6Status(policy: enabled ? policy : .system, warning: "路由状态未能更新")
             status.error = error.localizedDescription
             status.updatedAt = Date().timeIntervalSince1970
         }
@@ -452,10 +469,11 @@ private final class RouteController {
         enabled = false
         // On ordinary failures retry once, never use a broad deletion fallback.
         for _ in 0..<2 {
+            _ = publicRoutes.reconcile(.system, vpns: [], whitelist: []) { try snapshot() }
             for (address, gateway) in owned.sorted(by: { $0.key < $1.key }) {
                 try? deleteOwned(address, gateway: gateway)
             }
-            if owned.isEmpty { break }
+            if owned.isEmpty && publicRoutes.isEmpty { break }
         }
     }
 
@@ -707,6 +725,7 @@ private func selfTest() throws {
     try check(directRule(target4) == "IP-CIDR,203.0.113.8/32,DIRECT,no-resolve" &&
               directRule(target6).contains("/128,"), "per-family copy rules")
 
+    var failNetwork: String?
     var tunnelText = ""
     var router4 = "192.0.2.1", flags4 = "UGScg", linkUp = true, has6 = false
     var installed: [String: String] = [:], changes: [[String]] = []
@@ -727,6 +746,18 @@ private func selfTest() throws {
         case "/sbin/route" where args.contains("get"):
             if !args.contains("-ifscope") { return ok("interface: utun3\n") }
             return ok(args.contains("-inet") ? "gateway: \(router4)\ninterface: en0\n" : scoped)
+        case "/sbin/route" where args.contains("-net"):
+            changes.append(args)
+            let prefix = args[4] + "/" + args[6]
+            if args[1] == "delete" { installed[prefix] = nil; return ok("") }
+            guard args.suffix(2) == ["-static", "-proto1"], prefix != failNetwork,
+                  installed[prefix] == nil else { return CommandResult(status: 1, output: "", timedOut: false) }
+            if args[7] == "-interface", let index = Int(args[8].dropFirst(4)) {
+                installed[prefix] = "\(prefix) link#\(20 + index) UCS1 \(args[8])"
+            } else if args[7] == "::1", args[8] == "-reject" {
+                installed[prefix] = "\(prefix) ::1 UGRS1 lo0"
+            }
+            return ok("")
         case "/sbin/route" where args.contains("-host"):
             changes.append(args)
             let dst = args[4], gw = args[5]
@@ -826,6 +857,86 @@ private func selfTest() throws {
     do { try fake.setAddresses(["vpn.example.com"]); throw helperError("helper received DNS") }
     catch { try check(error.localizedDescription.contains("无效"), "no names accepted by helper") }
 
+    // Simulate the two-tunnel topology and an existing broader WireGuard route.
+    installed = ["2000::/3": "2000::/3 link#28 UCS utun8"]
+    changes.removeAll()
+    tunnelText = vpnBlock(8) + vpnBlock(12, "Forwarder")
+    let guarded = PublicIPv6Policy.vpn(mode: "vpn:Forwarder", protect: true)
+    let unguarded = PublicIPv6Policy.vpn(mode: "vpn:Forwarder", protect: false)
+    let encoded = try JSONEncoder().encode(HelperRequest(command: "enable", addresses: [target6], publicIPv6: guarded))
+    let roundTrip = try JSONDecoder().decode(HelperRequest.self, from: encoded)
+    try check(roundTrip.publicIPv6 == guarded, "policy IPC encoding")
+    func select(_ policy: PublicIPv6Policy) throws {
+        try fake.configure([target4, target6], ipv6: tunnelMode, ipv4: "en0", publicIPv6: policy)
+        fake.enabled = true
+        fake.reconcile()
+    }
+    try select(.system)
+    try check(changes.allSatisfy { $0[3] == "-host" }, "default configuration never modifies network routes")
+    try select(guarded)
+    try check(fake.status.publicIPv6?.forwarded == 4 && fake.status.publicIPv6?.rejected == 2 &&
+              fake.status.publicIPv6?.interface == "utun12" && fake.status.publicIPv6?.exceptions == 0,
+              "separate protected public VPN with existing /3")
+    try check(installed[target6]?.hasSuffix("utun8") == true && installed[target4]?.hasSuffix("en0") == true,
+              "exceptions retain their original paths")
+    let fixedPrefixes: Set<String> = ["2000::/4", "3000::/4", "2000::/5", "2800::/5", "3000::/5", "3800::/5"]
+    try check(Set(installed.keys) == fixedPrefixes.union([target6, target4, "2000::/3"]),
+              "only the six built-in networks")
+    let stableCount = changes.count
+    fake.reconcile()
+    try check(changes.count == stableCount, "no policy churn")
+    tunnelText = vpnBlock(8)
+    fake.reconcile()
+    try check(fake.status.publicIPv6?.forwarded == 0 && fake.status.publicIPv6?.rejected == 2 &&
+              installed.count == 5, "on disconnect retain only guards and original routes")
+    tunnelText += vpnBlock(15, "Forwarder")
+    fake.reconcile()
+    try check(fake.status.publicIPv6?.interface == "utun15" && installed["2800::/5"]?.hasSuffix("utun15") == true,
+              "follow renumbered tunnel")
+    tunnelText += vpnBlock(16, "Forwarder")
+    fake.reconcile()
+    try check(fake.status.publicIPv6?.interface == nil && fake.status.publicIPv6?.rejected == 2,
+              "ambiguous target retains guards")
+    try select(unguarded)
+    try check(installed.count == 3, "unguarded mode restores system routing while offline")
+    tunnelText = vpnBlock(8) + vpnBlock(15, "Forwarder")
+    fake.reconcile()
+    try check(installed.count == 7 && fake.status.publicIPv6?.forwarded == 4, "unguarded VPN")
+    try select(.reject)
+    try check(installed.count == 5 && installed["2000::/4"]?.contains("UGRS1") == true, "reject only")
+    try select(.system)
+    try check(installed.count == 3, "return to system preserves hosts")
+    installed["2000::/4"] = "2000::/4 ::1 UGRS1 lo0"
+    try select(.reject)
+    try check(fake.status.publicIPv6?.warning != nil && installed["3000::/4"] == nil,
+              "do not adopt preexisting matching routes")
+    try select(.system)
+    try check(installed.removeValue(forKey: "2000::/4") != nil, "preexisting route retained")
+    failNetwork = "3000::/5"
+    try select(guarded)
+    try check(installed.count == 5 && fake.status.publicIPv6?.warning != nil, "rollback partial VPN installation")
+    failNetwork = nil
+    fake.reconcile()
+    try check(fake.status.publicIPv6?.forwarded == 4, "retry after failed add")
+    installed["3000::/5"] = "3000::/5 link#35 UCS utun15"
+    fake.reconcile()
+    try check(installed["3000::/5"] != nil && installed.count == 6 && fake.status.publicIPv6?.warning != nil,
+              "never delete a replacement missing our marker")
+    installed["2001:db8:55::/48"] = "2001:db8:55::/48 link#1 UCS en1"
+    installed["3000::/5"] = nil
+    fake.reconcile()
+    try check(fake.status.publicIPv6?.exceptions == 1, "show unrelated more-specific prefixes")
+    do {
+        try fake.configure([], ipv6: "auto", ipv4: "auto", publicIPv6: .vpn(mode: "utun8", protect: false))
+        throw helperError("invalid label accepted")
+    } catch { try check(error.localizedDescription.contains("无效"), "reject raw tunnel selector") }
+    fake.cleanup()
+    try check(installed.count == 2 && installed["2000::/3"] != nil && installed["2001:db8:55::/48"] != nil,
+              "shutdown preserves exact prior routes")
+    try check(changes.filter { $0[3] == "-net" }.allSatisfy {
+        $0[2] == "-inet6" && $0[5] == "-prefixlen" && fixedPrefixes.contains($0[4] + "/" + $0[6])
+    }, "no default, arbitrary network or IPv4 policy changes")
+
     let controller = RouteController()
     try controller.setAddresses(["2001:db8::1", "2001:0db8::1"])
     do { try controller.setAddresses(["::/0"]); throw helperError("range unexpectedly accepted") }
@@ -843,7 +954,7 @@ private func selfTest() throws {
     multiple.withUnsafeBytes { bytes in _ = send(pair[0], bytes.baseAddress, bytes.count, 0) }
     do { _ = try readRequest(pair[1]); throw helperError("extra request unexpectedly accepted") }
     catch { try check(error.localizedDescription.contains("一个请求"), "reject multiple requests per connection") }
-    print("Helper self-tests passed (VPN renumbering, dual-stack lifecycle, routing parser, ownership, input limits and socket framing; no routes changed).")
+    print("Helper self-tests passed (public IPv6 policy, rollback, VPN renumbering, dual-stack lifecycle, routing parser, ownership, input limits and socket framing; no routes changed).")
 }
 
 @main
@@ -888,19 +999,20 @@ private enum HelperMain {
                     let request = try readRequest(client)
                     switch request.command {
                     case "status":
-                        guard request.addresses == nil && request.gateway == nil && request.interface == nil && request.ipv4Mode == nil else { throw helperError("status 不接受参数") }
+                        guard request.addresses == nil && request.gateway == nil && request.interface == nil && request.ipv4Mode == nil && request.publicIPv6 == nil else { throw helperError("status 不接受参数") }
                     case "enable", "update":
                         guard let addresses = request.addresses, request.gateway == nil else { throw helperError("缺少白名单地址") }
-                        try controller.configure(addresses, ipv6: request.interface, ipv4: request.ipv4Mode)
+                        try controller.configure(addresses, ipv6: request.interface, ipv4: request.ipv4Mode,
+                                                 publicIPv6: request.publicIPv6 ?? .system)
                         if request.command == "enable" { controller.enabled = true }
                         controller.reconcile()
                     case "disable", "stop":
-                        guard request.addresses == nil && request.gateway == nil && request.interface == nil && request.ipv4Mode == nil else { throw helperError("不接受额外参数") }
+                        guard request.addresses == nil && request.gateway == nil && request.interface == nil && request.ipv4Mode == nil && request.publicIPv6 == nil else { throw helperError("不接受额外参数") }
                         controller.enabled = false
                         controller.reconcile()
                         shouldStop = request.command == "stop"
                     case "removeBroadDefault":
-                        guard let gateway = request.gateway, request.addresses == nil, request.interface == nil && request.ipv4Mode == nil else { throw helperError("缺少待删除的网关") }
+                        guard let gateway = request.gateway, request.addresses == nil, request.interface == nil && request.ipv4Mode == nil && request.publicIPv6 == nil else { throw helperError("缺少待删除的网关") }
                         try controller.removeBroadDefault(gateway: gateway)
                         controller.reconcile()
                     default: throw helperError("不支持的命令")

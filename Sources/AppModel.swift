@@ -16,6 +16,48 @@ final class AppModel: ObservableObject {
     @Published var logLines: [String] = []
     @Published var broadDefaultGateway: String? = nil
     @Published var ipv6ProtectionText = "正在检查 IPv6 默认出口…"
+    @Published private(set) var publicPolicy: PublicIPv6Policy = {
+        guard let data = UserDefaults.standard.data(forKey: "publicIPv6Policy"),
+              let saved = try? JSONDecoder().decode(PublicIPv6Policy.self, from: data),
+              saved.valid else { return .system }
+        return saved
+    }()
+    @Published private(set) var publicStatus: PublicIPv6Status?
+    var requestedPolicy: PublicIPv6Policy { pauseIPv6 ? .system : publicPolicy }
+
+    var policyNotice: String {
+        if let warning = publicStatus?.warning { return warning }
+        if pauseIPv6 { return "IPv6 已暂停，白名单及白名单外路由均不维护" }
+        if publicPolicy == .system { return ipv6ProtectionText }
+        guard isEnabled else { return "开启管理后应用，范围为 2000::/3。更具体的路由仍然优先。" }
+        guard let current = publicStatus, current.policy == publicPolicy else { return "等待辅助程序确认路由" }
+        if let expected = current.interface {
+            guard let sample = lastStatus?.defaultIPv6Interface else { return "路由已安装，无法确认抽样出口，请检查 VPN" }
+            if expected != sample {
+                return "抽样出口为 " + sample + "，与所选出口 " + expected + " 不符，请检查更具体的路由"
+            }
+        }
+        return current.summary
+    }
+
+    var policyAttention: Bool {
+        if publicStatus?.warning != nil { return true }
+        guard isEnabled, requestedPolicy != .system, let current = publicStatus else { return false }
+        if current.exceptions > 0 { return true }
+        if case .vpn = requestedPolicy {
+            return current.interface == nil || current.interface != lastStatus?.defaultIPv6Interface
+        }
+        return current.rejected != 2
+    }
+
+    func setPublicPolicy(_ value: PublicIPv6Policy) {
+        guard !isBusy, value != publicPolicy, value.valid, let data = try? JSONEncoder().encode(value) else { return }
+        publicPolicy = value
+        UserDefaults.standard.set(data, forKey: "publicIPv6Policy")
+        log("白名单外 IPv6 · " + value.title)
+        if isEnabled { syncEntries() }
+    }
+
     @Published var lastUpdatedText = "尚未检查"
     /// "auto" (wired first, then Wi-Fi) or a physical interface such as en9.
     @Published private(set) var interfaceMode: String = {
@@ -280,7 +322,7 @@ final class AppModel: ObservableObject {
                 syncAgain = false
                 let addresses = effectiveAddresses
                 do {
-                    let response = try await service.request(HelperRequest(command: "update", addresses: addresses, ipv4Mode: ipv4Mode, interface: interfaceMode))
+                    let response = try await service.request(HelperRequest(command: "update", addresses: addresses, ipv4Mode: ipv4Mode, interface: interfaceMode, publicIPv6: requestedPolicy))
                     accept(response)
                     if response.ok && addresses == effectiveAddresses { needsRouteSync = false }
                 } catch { report(error.localizedDescription) }
@@ -291,14 +333,14 @@ final class AppModel: ObservableObject {
 
     func activate() {
         guard !isBusy else { return }
-        guard !selectedEntries.isEmpty || (weChatEnabled && !pauseIPv6) else { lastError = "请先勾选地址，确认对应的 IPv4 或 IPv6 出口未暂停。"; return }
+        guard requestedPolicy != .system || !selectedEntries.isEmpty || (weChatEnabled && !pauseIPv6) else { lastError = "请先勾选地址，确认对应的 IPv4 或 IPv6 出口未暂停。"; return }
         isBusy = true
         lastError = nil
         statusText = "正在准备路由服务，请完成 macOS 管理员授权…"
         Task {
             do {
                 try await ensureHelper()
-                let response = try await service.request(HelperRequest(command: "enable", addresses: effectiveAddresses, ipv4Mode: ipv4Mode, interface: interfaceMode))
+                let response = try await service.request(HelperRequest(command: "enable", addresses: effectiveAddresses, ipv4Mode: ipv4Mode, interface: interfaceMode, publicIPv6: requestedPolicy))
                 accept(response)
                 refreshDNS(force: true)
                 if response.ok { log("已启用白名单；每 3 秒自动检查出口网卡与网关") }
@@ -316,7 +358,7 @@ final class AppModel: ObservableObject {
                 let response = try await service.request(HelperRequest(command: "disable"))
                 accept(response)
                 if !isEnabled { dnsResults.removeAll() }
-                if response.ok { log("已停用并清理本应用管理的主机路由") }
+                if response.ok { log("已停用并清理本应用管理的路由") }
             } catch { report(error.localizedDescription) }
             isBusy = false
         }
@@ -488,6 +530,12 @@ final class AppModel: ObservableObject {
            let gateway = status.ipv4Gateway, let device = status.ipv4Interface {
             log("IPv4 出口网卡 \(device)，网关 \(gateway)")
         }
+        if publicStatus != status.publicIPv6 {
+            publicStatus = status.publicIPv6
+            if let state = publicStatus, state.policy != .system || state.warning != nil {
+                log("白名单外 IPv6 · " + state.summary)
+            }
+        }
         if let found = status.interfaces { interfaces = found }
         vpns = status.vpns ?? []
         activeInterface = status.interface
@@ -498,7 +546,9 @@ final class AppModel: ObservableObject {
         let firstConnection = lastStatus == nil
         lastStatus = status
         isEnabled = status.enabled
-        if firstConnection && status.enabled { syncEntries() }
+        if status.enabled && (firstConnection || status.publicIPv6?.policy != requestedPolicy) && !syncingEntries && !isBusy {
+            syncEntries()
+        }
         gatewayText = status.wifiGateway ?? "未发现 IPv6 网关"
         let active = Set(status.activeRoutes.map(\.address))
         let requested = Set(effectiveAddresses)
@@ -539,11 +589,12 @@ final class AppModel: ObservableObject {
         if !status.broadDefaults.isEmpty {
             ipv6ProtectionText = "当前有 Wi-Fi 默认直连路由，白名单以外的 IPv6 也可能直连。"
         } else if let interface = status.defaultIPv6Interface, interface.hasPrefix("utun") {
-            ipv6ProtectionText = "抽样公网 IPv6 路由指向 \(interface)。是否使用代理节点，仍需在 Shadowrocket 中确认规则与实际出口。"
+            let name = vpns.first { $0.name == interface }.map { " · " + $0.label } ?? ""
+            ipv6ProtectionText = "抽样出口 " + interface + name + "。系统选路不代表代理节点的最终出口。"
         } else if let interface = status.defaultIPv6Interface {
             ipv6ProtectionText = "抽样公网 IPv6 当前指向 \(interface)，可能直接使用真实网络出口。"
         } else {
-            ipv6ProtectionText = "未发现普通公网 IPv6 的可用路由。请先在 Shadowrocket 中配置完整 IPv6 接管；本应用不会代替代理。"
+            ipv6ProtectionText = "未发现可用的公网 IPv6 抽样路由。"
         }
         lastUpdatedText = DateFormatter.localizedString(from: Date(timeIntervalSince1970: status.updatedAt), dateStyle: .none, timeStyle: .medium)
         if let error = status.error, !error.isEmpty {

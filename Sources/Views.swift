@@ -178,7 +178,7 @@ struct MainView: View {
     }
 
     private var mainContent: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 13) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("IP 白名单").font(.system(size: 27, weight: .bold))
@@ -255,21 +255,11 @@ struct MainView: View {
                 .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
             }
 
+            publicIPv6Panel
+
             weChatPanel
 
             entriesPanel
-
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "shield.lefthalf.filled")
-                    .font(.system(size: 12)).foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(model.ipv6ProtectionText.isEmpty ? "白名单外 IPv6 的出口由系统和代理配置决定。" : model.ipv6ProtectionText)
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                    Text("不自动配置代理，也不保证其他 IPv6 已被代理；HTTP 代理应用还需添加 Shadowrocket DIRECT 规则。")
-                        .font(.system(size: 10)).foregroundStyle(.tertiary)
-                }
-                Spacer(minLength: 0)
-            }
 
             HStack(spacing: 8) {
                 Circle().fill(model.isEnabled ? UITheme.accent : Color.secondary.opacity(0.5))
@@ -284,6 +274,54 @@ struct MainView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var publicIPv6Panel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                Label("白名单外 IPv6", systemImage: "shield.lefthalf.filled")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                if case .vpn(let mode, let protect) = model.publicPolicy {
+                    Toggle("断线时拒绝", isOn: Binding(get: { protect }, set: {
+                        model.setPublicPolicy(.vpn(mode: mode, protect: $0))
+                    })).toggleStyle(.checkbox).font(.system(size: 11))
+                    .help("选中时预先安装拒绝路由。取消后，断线时流量可能转到其他网卡。")
+                }
+                Menu {
+                    Button { model.setPublicPolicy(.system) } label: {
+                        pickerRow("跟随系统", selected: model.publicPolicy == .system)
+                    }
+                    Divider()
+                    Text("指定 VPN")
+                    if model.vpns.isEmpty { Text("没有已命名的 VPN") }
+                    ForEach(model.vpns) { vpn in
+                        let available = selectedVPN(vpn.mode, ipv4: false, candidates: model.vpns) != nil
+                        let selected = model.publicPolicy == .vpn(mode: vpn.mode, protect: true) ||
+                            model.publicPolicy == .vpn(mode: vpn.mode, protect: false)
+                        Button {
+                            if !selected { model.setPublicPolicy(.vpn(mode: vpn.mode, protect: true)) }
+                        } label: {
+                            pickerRow(vpn.name + " · " + vpn.label + (available ? "" : "（不可用或重名）"),
+                                      selected: selected)
+                        }.disabled(!available)
+                    }
+                    Divider()
+                    Button { model.setPublicPolicy(.reject) } label: {
+                        pickerRow("禁止直连（拒绝其余公网 IPv6）", selected: model.publicPolicy == .reject)
+                    }
+                } label: {
+                    Text(String(model.publicPolicy.title.prefix(25))).lineLimit(1)
+                }
+                .fixedSize().controlSize(.small).accessibilityLabel("白名单外 IPv6 出口")
+                .help("只管理 2000::/3。指定 VPN 后默认开启断线时拒绝。白名单主机路由优先。")
+            }.disabled(model.isBusy || model.pauseIPv6)
+            Text(model.policyNotice)
+                .font(.system(size: 11)).foregroundStyle(model.policyAttention ? Color.orange : Color.secondary)
+                .lineLimit(2).help(model.policyNotice).textSelection(.enabled)
+        }
+        .padding(.horizontal, 13).padding(.vertical, 10)
+        .background(UITheme.muted, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var weChatPanel: some View {
@@ -568,6 +606,7 @@ struct MainView: View {
                 VStack(alignment: .leading, spacing: 22) {
             helpItem("bubble.left.and.bubble.right", "微信 IPv6 自动维护", "每 3 秒读取微信及辅助进程的连接目标；微信未运行时每 15 秒检查。最多缓存 128 个动态地址，总白名单上限 256。关闭自动维护会撤销动态路由但保留缓存；手动条目保留。动态地址 7 天未出现且无连接时清理，停用条目不会自动恢复。")
             helpItem("network", "自动发现的范围", "可能包括微信内打开的网站。规则按目标 IP 对整台 Mac 生效。无法识别本地代理背后的目标，也不保证捕获极短连接或所有 UDP 目标。不会强制 IPv6；首次连接可能需要重试。只读取进程路径、连接地址和状态，不读取聊天内容。")
+            helpItem("shield.lefthalf.filled", "白名单外 IPv6", "跟随系统不增加公网路由。指定 VPN 会将 2000::/3 导向所选隧道，默认勾选断线时拒绝。禁止直连会拒绝此范围的普通流量。白名单 /128 和其他更具体路由仍可优先。请先为代理节点保留必要的白名单。暂停 IPv6、停止管理或退出后撤销这些策略，系统重新选路。此功能不提供防火墙级隔离。")
             helpItem("link", "VPN 与 DDNS", "手动输入 DDNS 域名后，管理期间每分钟查询公网 IPv4。勾选阿里 DNS 会将该域名发送到阿里公共 DNS。VPN 按名称跟踪，仅在同名隧道唯一且支持该协议时维护路由。隧道不可用时移除本应用的对应路由，其他流量由系统选路。")
             helpItem("wifi", "插网线或切换 Wi-Fi 无需修改地址", "出口网卡可选“自动（优先有线）”或固定某块网卡（如 en0、en9）。IPv4 和 IPv6 可分别选择或暂停。管理时自动读取所选网卡的网关。同网段的目标走局域网，无需主机路由。")
             helpItem("lock.shield", "白名单地址会看到你的真实出口", "通过物理网卡直连时，目标服务器可以看到该网络的出口 IP。移除默认直连路由不会自动启用代理；Shadowrocket 未配置好时，白名单外 IPv6 可能不可用。")
@@ -687,6 +726,8 @@ struct StatusMenuView: View {
         Text("Wi-Fi 出口管理")
         Label(model.isEnabled ? "IP 白名单管理已开启" : "IP 白名单管理未开启", systemImage: model.isEnabled ? "checkmark.circle" : "pause.circle")
         Text("\(model.entries.filter(\.enabled).count) 个地址已勾选")
+        Text("白名单外 IPv6 · " + (model.pauseIPv6 ? "已暂停" : model.publicPolicy.title))
+        if model.policyAttention { Label("请核对白名单外 IPv6 出口", systemImage: "exclamationmark.triangle") }
         if model.broadDefaultGateway != nil { Label("存在默认 IPv6 直连路由", systemImage: "exclamationmark.triangle") }
         Divider()
         Button(model.isEnabled ? "停止管理" : "开启管理") {
